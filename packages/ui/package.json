@@ -11,6 +11,7 @@
     "./share": "./src/platform/share.ts",
     "./native-web": "./src/platform/native_web.ts",
     "./device-info": "./src/platform/deviceInfo.ts",
+    "./device-identity": "./src/platform/storage.ts",
     "./account-session": "./src/accountSession.ts",
     "./history-search": "./src/features/history/useHistorySync.ts",
     "./history": "./src/features/history/HistoryView.vue",

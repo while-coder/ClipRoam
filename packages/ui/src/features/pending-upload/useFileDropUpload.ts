@@ -27,13 +27,13 @@ async function captureDroppedFiles(picked: DroppedFiles): Promise<void> {
 }
 
 /** One upload hook for native paths and browser Files (PWA/VS Code/extensions). */
-export function useFileDropUpload(): void {
+export function useFileDropUpload(handleFileDrop?: (picked: DroppedFiles) => boolean): void {
   let disposed = false;
   let unlisten: Unlisten | undefined;
   onMounted(async () => {
     try {
       const cleanup = await native.onFileDrop((picked) => {
-        if (!disposed) void captureDroppedFiles(picked);
+        if (!disposed && !handleFileDrop?.(picked)) void captureDroppedFiles(picked);
       });
       if (disposed) cleanup();
       else unlisten = cleanup;

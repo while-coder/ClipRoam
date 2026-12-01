@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import RustSettingsDialog from "./features/settings/RustSettingsDialog.vue";
 import LanTransfer from "./features/lan/LanTransfer.vue";
+import LanUnreadBadge from "./features/lan/LanUnreadBadge.vue";
 import { Radio } from "lucide-vue-next";
 import IosShortcutsCard from "./features/settings/IosShortcutsCard.vue";
 import SharedApp from "@cliproam/ui/app";
@@ -9,7 +10,7 @@ import { isNative, isQuickPaste } from "@cliproam/ui/platform";
 import UpdaterDialog from "./features/updater/UpdaterDialog.vue";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke, addPluginListener } from "@tauri-apps/api/core";
-import { native } from "@cliproam/ui/native";
+import { native, type DroppedFiles } from "@cliproam/ui/native";
 import { initializeBossKey } from "./features/settings/bossKey";
 import { initializeStickyDesktop } from "./features/sticky/stickyWindows";
 import { iosShortcutsAvailable, initializeIosShortcuts } from "./features/shortcuts/iosShortcuts";
@@ -23,6 +24,10 @@ const mobileSettingsSections = computed(() => iosShortcutsAvailable.value ? [
 
 const sharedApp = ref<InstanceType<typeof SharedApp>>();
 const lanTransfer = ref<InstanceType<typeof LanTransfer>>();
+const lanUnread = computed(() => lanTransfer.value?.unreadTotal ?? 0);
+function handleFileDrop(picked: DroppedFiles): boolean {
+  return lanTransfer.value?.handleFileDrop(picked) ?? false;
+}
 let disposeWidgetNavigation: (() => void) | undefined;
 async function initializeWidgetNavigation(android: boolean): Promise<void> {
   const consume = async () => {
@@ -73,12 +78,12 @@ onMounted(async () => {
 </script>
 
 <template>
-  <SharedApp ref="sharedApp" :mobile-settings-sections="mobileSettingsSections">
+  <SharedApp ref="sharedApp" :mobile-settings-sections="mobileSettingsSections" :handle-file-drop="handleFileDrop">
     <template #setup-actions>
-      <SButton v-if="isNative" block @click="lanTransfer?.open()"><Radio :size="16" />免登录 · 局域网传输</SButton>
+      <SButton v-if="isNative" block @click="lanTransfer?.open()"><Radio :size="16" />免登录 · 局域网传输<LanUnreadBadge :count="lanUnread" /></SButton>
     </template>
     <template #navigation-extra>
-      <SButton v-if="isNative" @click="lanTransfer?.open()"><Radio :size="16" />局域网传输</SButton>
+      <SButton v-if="isNative" @click="lanTransfer?.open()"><Radio :size="16" />局域网传输<LanUnreadBadge :count="lanUnread" /></SButton>
     </template>
     <template #quick-paste="{ bindings, register }">
       <HistoryView :ref="register" v-bind="bindings" quick-paste />

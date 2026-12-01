@@ -1,5 +1,5 @@
 //! Account-independent LAN transfer. Discovery is untrusted; data connections pin
-//! the certificate obtained during connection setup. Users compare its code.
+//! the certificate obtained during connection setup.
 use axum::{
     body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Path as RoutePath, State},
@@ -10,6 +10,7 @@ use axum::{
 use futures_util::{StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
 mod discovery;
+pub(crate) mod history;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,7 +21,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
-use tokio::{io::AsyncWriteExt, sync::oneshot};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{oneshot, Semaphore},
+};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use uuid::Uuid;
 
@@ -31,6 +35,9 @@ const MAX_TEXT: u64 = 1024 * 1024;
 const MAX_TASKS: usize = 8;
 const OFFER_TTL: Duration = Duration::from_secs(120);
 const TRANSFER_TTL: Duration = Duration::from_secs(1800);
+const TRANSFER_CANCELLED: &str = "已取消传输";
+const TRANSFER_REJECTED: &str = "对方已拒绝";
+const TRANSFER_EXPIRED: &str = "接收确认超时";
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -64,6 +71,7 @@ pub(crate) struct Device {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Peer {
+    id: String,
     address: String,
     name: String,
 }
@@ -71,14 +79,23 @@ pub(crate) struct Peer {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Offer {
     sender: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_id: Option<String>,
     kind: String,
     name: String,
     size: u64,
 }
 impl Offer {
     fn validate(&self) -> Result<(), String> {
-        if self.sender.is_empty() || self.sender.len() > 128 {
+        if !valid_name(&self.sender) {
             return Err("设备名称不合法".into());
+        }
+        if self
+            .sender_id
+            .as_deref()
+            .is_some_and(|id| Uuid::parse_str(id).is_err())
+        {
+            return Err("设备 ID 不合法".into());
         }
         if self.kind != "text" && self.kind != "file" {
             return Err("不支持的传输类型".into());
@@ -116,6 +133,8 @@ pub(crate) struct Record {
     id: String,
     direction: String,
     peer: String,
+    #[serde(default)]
+    peer_id: Option<String>,
     kind: String,
     name: String,
     size: u64,
@@ -149,6 +168,8 @@ pub(crate) struct Snapshot {
     peers: Vec<Peer>,
     incoming: Vec<Incoming>,
     records: Vec<Record>,
+    cancellable: Vec<String>,
+    history_revision: u64,
     discovery_error: Option<String>,
 }
 #[derive(Clone)]
@@ -163,33 +184,157 @@ struct Inner {
     pending: HashMap<String, Pending>,
     records: Vec<Record>,
     connections: HashMap<String, Connection>,
+    transfers: HashMap<String, Transfer>,
 }
-struct Service {
-    device: Device,
+impl Inner {
+    fn record(
+        &mut self,
+        id: &str,
+        offer: &Offer,
+        direction: &str,
+        status: &str,
+        text: Option<String>,
+    ) {
+        // Retain all active jobs, but bound completed session history.
+        while self.records.len() >= 100 {
+            if let Some(index) = self
+                .records
+                .iter()
+                .rposition(|r| !matches!(r.status.as_str(), "queued" | "waiting" | "transferring"))
+            {
+                self.records.remove(index);
+            } else {
+                break;
+            }
+        }
+        self.records.insert(
+            0,
+            Record {
+                id: id.into(),
+                direction: direction.into(),
+                peer: offer.sender.clone(),
+                peer_id: offer.sender_id.as_deref().and_then(device_id),
+                kind: offer.kind.clone(),
+                name: offer.name.clone(),
+                size: offer.size,
+                transferred: 0,
+                status: status.into(),
+                created_at: now(),
+                path: None,
+                text,
+                error: None,
+            },
+        );
+    }
+}
+struct Transfer {
+    cancel: CancellationToken,
+    sender: Option<(IpAddr, String)>,
+}
+struct Receiver {
+    code: String,
     port: u16,
-    root: PathBuf,
-    inner: Mutex<Inner>,
     cancel: CancellationToken,
     server: axum_server::Handle,
+}
+
+#[derive(Clone)]
+struct ReceiveContext {
+    service: Arc<Service>,
+    receiver: Arc<Receiver>,
+}
+
+struct Service {
+    id: String,
+    name: Mutex<String>,
+    root: PathBuf,
+    history: Arc<history::HistoryStore>,
+    inner: Mutex<Inner>,
+    send_slots: Semaphore,
+    receiver: tokio::sync::Mutex<Option<Arc<Receiver>>>,
+    cancel: CancellationToken,
     discovery: Mutex<Option<discovery::Discovery>>,
     discovery_error: Mutex<Option<String>>,
 }
 impl Drop for Service {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.server.shutdown();
         if let Some(d) = self.discovery.get_mut().unwrap().take() {
             d.shutdown();
         }
     }
 }
 #[derive(Default)]
-pub(crate) struct LanState(tokio::sync::Mutex<Option<Arc<Service>>>);
+pub(crate) struct LanState {
+    service: tokio::sync::Mutex<Option<Arc<Service>>>,
+    history: Arc<history::HistoryStore>,
+}
 
 fn prune(inner: &mut Inner) {
     inner.pending.retain(|_, p| p.expires > Instant::now());
 }
 impl Service {
+    fn new(id: String, name: String, root: PathBuf, history: Arc<history::HistoryStore>) -> Self {
+        Self {
+            id,
+            name: Mutex::new(name),
+            root,
+            history,
+            inner: Mutex::new(Inner::default()),
+            send_slots: Semaphore::new(MAX_TASKS),
+            receiver: tokio::sync::Mutex::new(None),
+            cancel: CancellationToken::new(),
+            discovery: Mutex::new(None),
+            discovery_error: Mutex::new(None),
+        }
+    }
+
+    fn local_device(&self, receiver: &Receiver) -> Device {
+        Device {
+            id: self.id.clone(),
+            name: self.name.lock().unwrap().clone(),
+            protocol: 1,
+            code: receiver.code.clone(),
+        }
+    }
+
+    fn advertise(&self, receiver: Option<&Receiver>) {
+        if let Some(discovery) = self.discovery.lock().unwrap().as_ref() {
+            let name = self.name.lock().unwrap();
+            if let Err(e) = discovery.advertise(
+                &self.id,
+                receiver.map(|receiver| (name.as_str(), receiver.port)),
+            ) {
+                *self.discovery_error.lock().unwrap() = Some(format!("无法更新设备广播：{e}"));
+            }
+        }
+    }
+
+    fn set_name(&self, name: String, receiver: Option<&Receiver>) {
+        let mut current = self.name.lock().unwrap();
+        if *current != name {
+            *current = name;
+            drop(current);
+            if receiver.is_some() {
+                self.advertise(receiver);
+            }
+        }
+    }
+
+    fn close_receiver(&self, slot: &mut Option<Arc<Receiver>>) {
+        if let Some(receiver) = slot.take() {
+            {
+                let mut inner = self.inner.lock().unwrap();
+                receiver.cancel.cancel();
+                inner.pending.clear();
+            }
+            receiver
+                .server
+                .graceful_shutdown(Some(Duration::from_secs(5)));
+            self.advertise(None);
+        }
+    }
+
     fn update(&self, id: &str, transferred: u64, status: &str, error: Option<String>) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(record) = inner.records.iter_mut().find(|r| r.id == id) {
@@ -198,56 +343,55 @@ impl Service {
             record.error = error;
         }
     }
-    fn record(&self, id: &str, offer: &Offer, direction: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        // Retain all active jobs, but bound completed session history.
-        while inner.records.len() >= 100 {
-            if let Some(index) = inner
-                .records
-                .iter()
-                .rposition(|r| matches!(r.status.as_str(), "completed" | "failed"))
-            {
-                inner.records.remove(index);
-            } else {
-                break;
-            }
+    fn final_record(&self, id: &str, failure: Option<String>) -> Option<Record> {
+        let inner = self.inner.lock().unwrap();
+        let mut record = inner.records.iter().find(|r| r.id == id)?.clone();
+        record.status = match failure.as_deref() {
+            Some(TRANSFER_CANCELLED) => "cancelled",
+            Some(TRANSFER_REJECTED) => "rejected",
+            Some(TRANSFER_EXPIRED) => "expired",
+            Some(_) => "failed",
+            None => "completed",
         }
-        inner.records.insert(
-            0,
-            Record {
-                id: id.into(),
-                direction: direction.into(),
-                peer: offer.sender.clone(),
-                kind: offer.kind.clone(),
-                name: offer.name.clone(),
-                size: offer.size,
-                transferred: 0,
-                status: "transferring".into(),
-                created_at: now(),
-                path: None,
-                text: None,
-                error: None,
-            },
-        );
+        .into();
+        if failure.is_none() {
+            record.transferred = record.size;
+        }
+        record.error = if record.status == "failed" {
+            failure
+        } else {
+            None
+        };
+        Some(record)
+    }
+    fn publish_record(&self, record: Record) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(current) = inner.records.iter_mut().find(|r| r.id == record.id) {
+            *current = record;
+        }
     }
 }
-async fn running(state: &LanState) -> Result<Arc<Service>, String> {
+fn device_id(id: &str) -> Option<String> {
+    Uuid::parse_str(id).ok().map(|id| id.to_string())
+}
+async fn session(state: &LanState) -> Result<Arc<Service>, String> {
     state
-        .0
+        .service
         .lock()
         .await
         .clone()
         .filter(|service| !service.cancel.is_cancelled())
-        .ok_or_else(|| "请先开启局域网传输".into())
+        .ok_or_else(|| "请先打开局域网传输界面".into())
 }
-fn addresses(port: u16) -> Vec<String> {
+fn addresses(port: Option<u16>) -> Vec<String> {
     let mut result: Vec<_> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|iface| match iface.ip() {
-            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
-                Some(format!("{ip}:{port}"))
-            }
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(match port {
+                Some(port) => format!("{ip}:{port}"),
+                None => ip.to_string(),
+            }),
             _ => None,
         })
         .collect();
@@ -256,35 +400,107 @@ fn addresses(port: u16) -> Vec<String> {
     result
 }
 
-#[tauri::command]
-pub(crate) async fn native_lan_start(
-    app: AppHandle,
-    state: tauri::State<'_, LanState>,
-    name: String,
-) -> Result<(), String> {
-    let mut slot = state.0.lock().await;
-    if slot.as_ref().is_some_and(|s| !s.cancel.is_cancelled()) {
-        return Ok(());
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 80
+}
+
+// DNS-SD TXT strings have a 255-byte limit, while a shared alias can contain 80 Unicode characters.
+fn name_parts(name: &str) -> (&str, &str) {
+    let mut boundary = name.len().min(249);
+    while !name.is_char_boundary(boundary) {
+        boundary -= 1;
     }
-    slot.take();
+    name.split_at(boundary)
+}
+
+async fn prepare(
+    app: &AppHandle,
+    state: &LanState,
+    id: &str,
+    name: &str,
+) -> Result<Arc<Service>, String> {
+    let id = device_id(id).ok_or("本机设备 ID 不合法")?;
+    if !valid_name(name) {
+        return Err("请输入设备名称（最多 80 个字符）".into());
+    }
+    let mut slot = state.service.lock().await;
+    if let Some(service) = slot.as_ref() {
+        if service.id != id {
+            return Err("本机设备 ID 已更改，请重新启动 App".into());
+        }
+        return Ok(service.clone());
+    }
     let root = app.path().app_local_data_dir().map_err(err)?.join("lan");
     tokio::fs::create_dir_all(root.join("inbox"))
         .await
         .map_err(err)?;
-    let name: String = name.trim().chars().take(40).collect();
-    if name.is_empty() || name.len() > 128 {
-        return Err("请输入设备名称（最多 40 个字符）".into());
-    }
-    let identity = root.join("device-id");
-    let id = match tokio::fs::read_to_string(&identity).await {
-        Ok(id) => Uuid::parse_str(id.trim()).map_err(err)?.to_string(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let id = Uuid::new_v4().to_string();
-            tokio::fs::write(identity, &id).await.map_err(err)?;
-            id
+    history::clean_inbox(&root).await?;
+    let service = Arc::new(Service::new(
+        id,
+        name.trim().into(),
+        root,
+        state.history.clone(),
+    ));
+    match discovery::start(&service) {
+        Ok(discovery) => *service.discovery.lock().unwrap() = Some(discovery),
+        Err(e) => {
+            *service.discovery_error.lock().unwrap() =
+                Some(format!("自动发现不可用，可手动连接：{e}"));
         }
-        Err(e) => return Err(err(e)),
-    };
+    }
+    *slot = Some(service.clone());
+    Ok(service)
+}
+
+#[tauri::command]
+pub(crate) async fn native_lan_prepare(
+    app: AppHandle,
+    state: tauri::State<'_, LanState>,
+    device_id: String,
+    name: String,
+) -> Result<(), String> {
+    let service = prepare(&app, &state, &device_id, &name).await?;
+    let receiver = service.receiver.lock().await;
+    service.set_name(name.trim().into(), receiver.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn native_lan_rescan(state: tauri::State<'_, LanState>) -> Result<(), String> {
+    let service = session(&state).await?;
+    let receiver = service.receiver.lock().await;
+    {
+        let mut discovery = service.discovery.lock().unwrap();
+        *service.discovery_error.lock().unwrap() = None;
+        if discovery
+            .as_ref()
+            .is_some_and(|current| current.rescan().is_ok())
+        {
+            return Ok(());
+        }
+        if let Some(previous) = discovery.take() {
+            previous.shutdown();
+        }
+        service.inner.lock().unwrap().peers.clear();
+        *discovery = Some(discovery::start(&service)?);
+    }
+    service.advertise(receiver.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn native_lan_start(
+    app: AppHandle,
+    state: tauri::State<'_, LanState>,
+    device_id: String,
+    name: String,
+) -> Result<(), String> {
+    let service = prepare(&app, &state, &device_id, &name).await?;
+    let mut slot = service.receiver.lock().await;
+    service.set_name(name.trim().into(), slot.as_deref());
+    if slot.is_some() {
+        return Ok(());
+    }
     let cert = rcgen::generate_simple_self_signed(vec!["cliproam.local".into()]).map_err(err)?;
     let der = cert.cert.der().to_vec();
     let tls = axum_server::tls_rustls::RustlsConfig::from_der(
@@ -297,77 +513,55 @@ pub(crate) async fn native_lan_start(
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 53319))
         .or_else(|_| std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)))
         .map_err(err)?;
+    start_receiver(&service, &mut slot, code(&der), listener, tls)
+}
+
+fn start_receiver(
+    service: &Arc<Service>,
+    slot: &mut Option<Arc<Receiver>>,
+    code: String,
+    listener: std::net::TcpListener,
+    tls: axum_server::tls_rustls::RustlsConfig,
+) -> Result<(), String> {
     listener.set_nonblocking(true).map_err(err)?;
-    let port = listener.local_addr().map_err(err)?.port();
-    let device = Device {
-        id,
-        name,
-        protocol: 1,
-        code: code(&der),
-    };
-    let mut inner = Inner::default();
-    // Only a completed receipt is durable. Never expose interrupted partial files.
-    let mut dirs = tokio::fs::read_dir(root.join("inbox")).await.map_err(err)?;
-    while let Some(entry) = dirs.next_entry().await.map_err(err)? {
-        if let Ok(bytes) = tokio::fs::read(entry.path().join("receipt.json")).await {
-            if let Ok(record) = serde_json::from_slice::<Record>(&bytes) {
-                inner.records.push(record);
-            }
-        } else if entry.file_type().await.map_err(err)?.is_dir() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| Uuid::parse_str(name).is_ok())
-            {
-                let _ = tokio::fs::remove_dir_all(entry.path()).await;
-            }
-        }
-    }
-    inner
-        .records
-        .sort_by_key(|r| std::cmp::Reverse(r.created_at));
-    inner.records.truncate(100);
-    let service = Arc::new(Service {
-        device,
-        port,
-        root,
-        inner: Mutex::new(inner),
+    let receiver = Arc::new(Receiver {
+        code,
+        port: listener.local_addr().map_err(err)?.port(),
         cancel: CancellationToken::new(),
         server: axum_server::Handle::new(),
-        discovery: Mutex::new(None),
-        discovery_error: Mutex::new(None),
     });
-    match discovery::start(&service) {
-        Ok(discovery) => *service.discovery.lock().unwrap() = Some(discovery),
-        Err(e) => {
-            *service.discovery_error.lock().unwrap() =
-                Some(format!("自动发现不可用，可手动连接：{e}"))
-        }
-    }
-    let router = router(&service);
-    let handle = service.server.clone();
-    let cancel = service.cancel.clone();
-    tauri::async_runtime::spawn(async move {
+    let context = ReceiveContext {
+        service: service.clone(),
+        receiver: receiver.clone(),
+    };
+    let routes = router(context.clone());
+    service.advertise(Some(&receiver));
+    *slot = Some(receiver);
+    tokio::spawn(async move {
         let result = axum_server::from_tcp_rustls(listener, tls)
-            .handle(handle)
-            .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+            .handle(context.receiver.server.clone())
+            .serve(routes.into_make_service_with_connect_info::<SocketAddr>())
             .await;
         if let Err(e) = result {
             log::error!("[lan] server failed: {e}");
         }
-        cancel.cancel();
+        let mut slot = context.service.receiver.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &context.receiver))
+        {
+            context.service.close_receiver(&mut slot);
+        }
     });
-    *slot = Some(service);
     Ok(())
 }
+
 #[tauri::command]
 pub(crate) async fn native_lan_stop(state: tauri::State<'_, LanState>) -> Result<(), String> {
-    if let Some(service) = state.0.lock().await.take() {
-        service.cancel.cancel();
-        service.server.shutdown();
-        if let Some(discovery) = service.discovery.lock().unwrap().take() {
-            discovery.shutdown();
-        }
+    let service = state.service.lock().await.clone();
+    if let Some(service) = service {
+        let mut slot = service.receiver.lock().await;
+        service.close_receiver(&mut slot);
     }
     Ok(())
 }
@@ -375,50 +569,62 @@ pub(crate) async fn native_lan_stop(state: tauri::State<'_, LanState>) -> Result
 pub(crate) async fn native_lan_snapshot(
     state: tauri::State<'_, LanState>,
 ) -> Result<Snapshot, String> {
-    let slot = state.0.lock().await;
-    let Some(s) = slot.as_ref() else {
+    let service = state.service.lock().await.clone();
+    let Some(s) = service else {
         return Ok(Snapshot {
             running: false,
             device: None,
-            addresses: vec![],
+            addresses: addresses(None),
             peers: vec![],
             incoming: vec![],
             records: vec![],
+            cancellable: vec![],
+            history_revision: state.history.revision(),
             discovery_error: None,
         });
     };
+    let receiver = s.receiver.lock().await;
     let mut inner = s.inner.lock().unwrap();
     prune(&mut inner);
     let discovery_error = s.discovery_error.lock().unwrap().clone();
+    let mut offers: Vec<_> = inner
+        .pending
+        .iter()
+        .filter(|(_, pending)| pending.decision.is_some())
+        .collect();
+    offers.sort_by(|(id_a, a), (id_b, b)| a.expires.cmp(&b.expires).then_with(|| id_a.cmp(id_b)));
     Ok(Snapshot {
-        running: !s.cancel.is_cancelled(),
-        device: Some(s.device.clone()),
-        addresses: addresses(s.port),
+        running: receiver.is_some(),
+        device: receiver.as_ref().map(|receiver| s.local_device(receiver)),
+        addresses: addresses(receiver.as_ref().map(|receiver| receiver.port)),
         peers: inner.peers.values().flatten().cloned().collect(),
-        incoming: inner
-            .pending
-            .iter()
-            .filter(|(_, p)| p.decision.is_some())
-            .map(|(id, p)| Incoming {
+        incoming: offers
+            .into_iter()
+            .map(|(id, pending)| Incoming {
                 id: id.clone(),
-                offer: p.offer.clone(),
-                address: p.ip.to_string(),
+                offer: pending.offer.clone(),
+                address: pending.ip.to_string(),
             })
             .collect(),
         records: inner.records.clone(),
+        cancellable: inner.transfers.keys().cloned().collect(),
+        history_revision: state.history.revision(),
         discovery_error,
     })
 }
-fn router(s: &Arc<Service>) -> Router {
+fn router(context: ReceiveContext) -> Router {
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/offers", post(offer))
-        .route("/v1/upload/{id}", put(upload))
+        .route("/v1/upload/{id}", put(upload).delete(cancel_upload))
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .with_state(s.clone())
+        .with_state(context)
 }
-async fn info(State(s): State<Arc<Service>>) -> Json<Device> {
-    Json(s.device.clone())
+async fn info(State(context): State<ReceiveContext>) -> Result<Json<Device>, ApiError> {
+    if context.receiver.cancel.is_cancelled() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "已关闭接收".into()));
+    }
+    Ok(Json(context.service.local_device(&context.receiver)))
 }
 
 struct PendingOffer {
@@ -434,15 +640,22 @@ impl Drop for PendingOffer {
     }
 }
 async fn offer(
-    State(s): State<Arc<Service>>,
+    State(ReceiveContext {
+        service: s,
+        receiver,
+    }): State<ReceiveContext>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     Json(offer): Json<Offer>,
 ) -> Result<Json<Permit>, ApiError> {
     offer.validate().map_err(api_error)?;
     let id = Uuid::new_v4().to_string();
     let (tx, rx) = oneshot::channel();
+    let expires = Instant::now() + OFFER_TTL;
     {
         let mut inner = s.inner.lock().unwrap();
+        if receiver.cancel.is_cancelled() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "已关闭接收".into()));
+        }
         prune(&mut inner);
         let active = inner
             .records
@@ -457,7 +670,7 @@ async fn offer(
             Pending {
                 offer,
                 ip: source.ip(),
-                expires: Instant::now() + OFFER_TTL,
+                expires,
                 decision: Some(tx),
                 token: None,
             },
@@ -468,16 +681,36 @@ async fn offer(
         id: id.clone(),
         keep: false,
     };
-    let accepted = tokio::select! { _ = s.cancel.cancelled() => false, result = tokio::time::timeout(OFFER_TTL, rx) => matches!(result, Ok(Ok(true))) };
-    if !accepted {
-        s.inner.lock().unwrap().pending.remove(&id);
-        return Err((StatusCode::FORBIDDEN, "接收方拒绝、取消或确认超时".into()));
+    let decision = tokio::select! {
+        _ = receiver.cancel.cancelled() => return Err((StatusCode::SERVICE_UNAVAILABLE, "已关闭接收".into())),
+        result = tokio::time::timeout(OFFER_TTL, rx) => result,
+    };
+    match decision {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            let rejected = s.inner.lock().unwrap().pending.remove(&id);
+            if let Some(pending) = rejected {
+                s.inner.lock().unwrap().record(
+                    &id,
+                    &pending.offer,
+                    "receive",
+                    "transferring",
+                    None,
+                );
+                history::finish(&s, &id, None, None, Some(TRANSFER_REJECTED.into())).await;
+            }
+            return Err((StatusCode::FORBIDDEN, TRANSFER_REJECTED.into()));
+        }
+        Ok(Err(_)) if Instant::now() < expires => {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "接收确认已中断".into()))
+        }
+        Ok(Err(_)) | Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, TRANSFER_EXPIRED.into())),
     }
     let mut inner = s.inner.lock().unwrap();
     let pending = inner
         .pending
         .get_mut(&id)
-        .ok_or_else(|| api_error("请求已过期"))?;
+        .ok_or_else(|| (StatusCode::REQUEST_TIMEOUT, TRANSFER_EXPIRED.into()))?;
     let token = Uuid::new_v4().to_string();
     pending.token = Some(token.clone());
     pending.expires = Instant::now() + Duration::from_secs(600);
@@ -495,7 +728,7 @@ pub(crate) async fn native_lan_decide(
     id: String,
     accept: bool,
 ) -> Result<(), String> {
-    let s = running(&state).await?;
+    let s = session(&state).await?;
     let mut inner = s.inner.lock().unwrap();
     prune(&mut inner);
     let pending = inner.pending.get_mut(&id).ok_or("请求已过期")?;
@@ -519,54 +752,152 @@ impl Drop for PartialDirectory {
         }
     }
 }
+#[tauri::command]
+pub(crate) async fn native_lan_cancel(
+    state: tauri::State<'_, LanState>,
+    id: String,
+) -> Result<(), String> {
+    let service = session(&state).await?;
+    let inner = service.inner.lock().unwrap();
+    let transfer = inner.transfers.get(&id).ok_or("传输已结束")?;
+    transfer.cancel.cancel();
+    Ok(())
+}
+
+fn authorized(source: IpAddr, token: &str, address: IpAddr, headers: &HeaderMap) -> bool {
+    source == address
+        && headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            == Some(format!("Bearer {token}").as_str())
+}
+
+async fn cancel_upload(
+    State(ReceiveContext { service, .. }): State<ReceiveContext>,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let mut inner = service.inner.lock().unwrap();
+    prune(&mut inner);
+    if let Some(transfer) = inner.transfers.get(&id) {
+        if let Some((ip, token)) = &transfer.sender {
+            if authorized(*ip, token, source.ip(), &headers) {
+                transfer.cancel.cancel();
+                return Ok(StatusCode::NO_CONTENT);
+            }
+        }
+    } else if inner.pending.get(&id).is_some_and(|pending| {
+        pending.offer.kind == "file"
+            && pending
+                .token
+                .as_deref()
+                .is_some_and(|token| authorized(pending.ip, token, source.ip(), &headers))
+    }) {
+        inner.pending.remove(&id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    Err((StatusCode::FORBIDDEN, "传输已结束或凭证无效".into()))
+}
+
 async fn upload(
-    State(s): State<Arc<Service>>,
+    State(ReceiveContext {
+        service: s,
+        receiver,
+    }): State<ReceiveContext>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     RoutePath(id): RoutePath<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<bool>, ApiError> {
+    let cancel = CancellationToken::new();
     let offer = {
         let mut inner = s.inner.lock().unwrap();
+        if receiver.cancel.is_cancelled() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "已关闭接收".into()));
+        }
         prune(&mut inner);
         let pending = inner
             .pending
             .get(&id)
             .ok_or((StatusCode::FORBIDDEN, "传输凭证无效或已过期".into()))?;
-        let auth = headers.get("authorization").and_then(|h| h.to_str().ok());
-        if pending.ip != source.ip()
-            || pending
-                .token
-                .as_ref()
-                .map(|token| format!("Bearer {token}"))
-                .as_deref()
-                != auth
-            || pending.token.is_none()
+        if !pending
+            .token
+            .as_deref()
+            .is_some_and(|token| authorized(pending.ip, token, source.ip(), &headers))
         {
             return Err((StatusCode::FORBIDDEN, "传输凭证无效".into()));
         }
-        inner.pending.remove(&id).unwrap().offer
+        let pending = inner.pending.remove(&id).unwrap();
+        if pending.offer.kind == "file" {
+            inner.transfers.insert(
+                id.clone(),
+                Transfer {
+                    cancel: cancel.clone(),
+                    sender: pending.token.map(|token| (pending.ip, token)),
+                },
+            );
+        }
+        inner.record(&id, &pending.offer, "receive", "transferring", None);
+        pending.offer
     };
-    s.record(&id, &offer, "receive");
-    let result = tokio::select! { _ = s.cancel.cancelled() => Err("已关闭局域网传输".into()), result = tokio::time::timeout(TRANSFER_TTL, receive(&s, &id, &offer, body)) => result.unwrap_or_else(|_| Err("传输超时".into())) };
-    if let Err(e) = result {
-        let transferred = s
-            .inner
-            .lock()
-            .unwrap()
-            .records
-            .iter()
-            .find(|r| r.id == id)
-            .map_or(0, |r| r.transferred);
-        s.update(&id, transferred, "failed", Some(e.clone()));
-        return Err(api_error(e));
-    }
-    Ok(Json(true))
+    tokio::spawn(async move { process_upload(&s, &receiver, id, offer, body, cancel).await })
+        .await
+        .map_err(api_error)?
 }
-async fn receive(s: &Service, id: &str, offer: &Offer, body: Body) -> Result<(), String> {
-    let directory = s.root.join("inbox").join(id);
+
+async fn process_upload(
+    s: &Service,
+    receiver: &Receiver,
+    id: String,
+    offer: Offer,
+    body: Body,
+    cancel: CancellationToken,
+) -> Result<Json<bool>, ApiError> {
+    let received = tokio::select! {
+        _ = cancel.cancelled() => Err(TRANSFER_CANCELLED.into()),
+        _ = receiver.cancel.cancelled() => Err("已关闭接收".into()),
+        result = tokio::time::timeout(TRANSFER_TTL, receive(s, &id, &offer, body)) => result.unwrap_or_else(|_| Err("传输超时".into())),
+    };
+    let cancelled = {
+        let mut inner = s.inner.lock().unwrap();
+        inner.transfers.remove(&id);
+        cancel.is_cancelled()
+    };
+    let received = if cancelled {
+        Err(TRANSFER_CANCELLED.into())
+    } else {
+        received
+    };
+    let result = match received {
+        Ok((record, cleanup)) => history::commit_received(s, record, cleanup).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(record) => {
+            s.publish_record(record);
+            Ok(Json(true))
+        }
+        Err(e) => {
+            history::finish(s, &id, None, None, Some(e.clone())).await;
+            if e == TRANSFER_CANCELLED {
+                Err((StatusCode::CONFLICT, e))
+            } else {
+                Err(api_error(e))
+            }
+        }
+    }
+}
+async fn receive(
+    s: &Service,
+    id: &str,
+    offer: &Offer,
+    body: Body,
+) -> Result<(Record, PartialDirectory), String> {
+    let inbox = s.root.join("inbox");
+    let directory = inbox.join(".partial").join(id);
     tokio::fs::create_dir_all(&directory).await.map_err(err)?;
-    let mut cleanup = PartialDirectory {
+    let cleanup = PartialDirectory {
         path: directory.clone(),
         committed: false,
     };
@@ -617,37 +948,17 @@ async fn receive(s: &Service, id: &str, offer: &Offer, body: Body) -> Result<(),
     tokio::fs::rename(&partial, &destination)
         .await
         .map_err(err)?;
-    let record = {
-        let inner = s.inner.lock().unwrap();
-        let mut r = inner
-            .records
-            .iter()
-            .find(|r| r.id == id)
-            .cloned()
-            .ok_or("传输记录不存在")?;
-        r.status = "completed".into();
-        r.path = Some(destination.to_string_lossy().into_owned());
-        r.text = text;
-        r
-    };
-    tokio::fs::write(
-        directory.join("receipt.tmp"),
-        serde_json::to_vec(&record).map_err(err)?,
-    )
-    .await
-    .map_err(err)?;
-    tokio::fs::rename(
-        directory.join("receipt.tmp"),
-        directory.join("receipt.json"),
-    )
-    .await
-    .map_err(err)?;
-    cleanup.committed = true;
-    let mut inner = s.inner.lock().unwrap();
-    if let Some(r) = inner.records.iter_mut().find(|r| r.id == id) {
-        *r = record;
-    }
-    Ok(())
+    let mut record = s.final_record(id, None).ok_or("传输记录不存在")?;
+    record.path = Some(
+        inbox
+            .join(id)
+            .join("files")
+            .join(&offer.name)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    record.text = text;
+    Ok((record, cleanup))
 }
 
 // Parse literal IPs only: a manual address must never become an arbitrary URL.
@@ -682,18 +993,25 @@ fn client_builder() -> reqwest::ClientBuilder {
 async fn small_json<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
 ) -> Result<T, String> {
-    if !response.status().is_success() {
-        return Err(format!(
-            "对方返回错误（{}），可能已拒绝、超时或服务不可用",
-            response.status()
-        ));
-    }
+    let status = response.status();
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(err)? {
         if bytes.len() + chunk.len() > 16 * 1024 {
             return Err("对方返回数据过大".into());
         }
         bytes.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        let detail: String = String::from_utf8_lossy(&bytes)
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+        return Err(if detail.is_empty() {
+            format!("对方返回错误（{status}）")
+        } else {
+            format!("对方返回错误（{status}）：{detail}")
+        });
     }
     serde_json::from_slice(&bytes).map_err(err)
 }
@@ -708,7 +1026,7 @@ pub(crate) async fn native_lan_connect(
     state: tauri::State<'_, LanState>,
     target: String,
 ) -> Result<Connected, String> {
-    connect(&running(&state).await?, target).await
+    connect(&session(&state).await?, target).await
 }
 async fn connect(s: &Arc<Service>, target: String) -> Result<Connected, String> {
     let addr = address(&target)?;
@@ -729,15 +1047,12 @@ async fn connect(s: &Arc<Service>, target: String) -> Result<Connected, String> 
         .and_then(|info| info.peer_certificate())
         .ok_or("无法获取设备证书")?
         .to_vec();
-    let device: Device = small_json(response).await?;
-    if device.protocol != 1
-        || device.code != code(&certificate)
-        || device.name.is_empty()
-        || device.name.len() > 128
-    {
+    let mut device: Device = small_json(response).await?;
+    if device.protocol != 1 || device.code != code(&certificate) || !valid_name(&device.name) {
         return Err("对方不是兼容的 ClipRoam 设备".into());
     }
-    if device.id == s.device.id {
+    device.id = device_id(&device.id).ok_or("对方设备 ID 不合法")?;
+    if device.id == s.id {
         return Err("不能连接本机".into());
     }
     let client = client_builder()
@@ -748,6 +1063,14 @@ async fn connect(s: &Arc<Service>, target: String) -> Result<Connected, String> 
         .map_err(err)?;
     let connection_id = Uuid::new_v4().to_string();
     let mut inner = s.inner.lock().unwrap();
+    for peer in inner
+        .peers
+        .values_mut()
+        .flatten()
+        .filter(|peer| peer.id == device.id)
+    {
+        peer.name.clone_from(&device.name);
+    }
     if inner.connections.len() >= 32 {
         inner.connections.clear();
     }
@@ -771,7 +1094,7 @@ pub(crate) async fn native_lan_send(
     text: Option<String>,
     path: Option<String>,
 ) -> Result<(), String> {
-    send(&running(&state).await?, connection_id, text, path).await
+    send(&session(&state).await?, connection_id, text, path).await
 }
 async fn send(
     s: &Arc<Service>,
@@ -779,89 +1102,181 @@ async fn send(
     text: Option<String>,
     path: Option<String>,
 ) -> Result<(), String> {
-    let connection = {
-        let inner = s.inner.lock().unwrap();
-        if inner
-            .records
-            .iter()
-            .filter(|r| {
-                r.direction == "send" && matches!(r.status.as_str(), "waiting" | "transferring")
-            })
-            .count()
-            >= MAX_TASKS
-        {
-            return Err("发送任务已满".into());
-        }
-        inner
-            .connections
-            .get(&connection_id)
-            .cloned()
-            .ok_or("请重新连接目标设备")?
-    };
-    let (offer, body) = match (text, path) {
-        (Some(text), None) => {
-            let offer = Offer {
-                sender: s.device.name.clone(),
-                kind: "text".into(),
-                name: "文本.txt".into(),
-                size: text.len() as u64,
-            };
-            offer.validate()?;
-            (offer, reqwest::Body::from(text))
-        }
+    let connection = s
+        .inner
+        .lock()
+        .unwrap()
+        .connections
+        .get(&connection_id)
+        .cloned()
+        .ok_or("请重新连接目标设备")?;
+    let source_path = path
+        .as_deref()
+        .filter(|path| {
+            let path = Path::new(path);
+            path.is_absolute()
+                && !path.starts_with(s.root.join("outbox"))
+                && !s
+                    .root
+                    .parent()
+                    .is_some_and(|app| path.starts_with(app.join("histories/lan/files/picked")))
+        })
+        .map(str::to_owned);
+    let sender = s.name.lock().unwrap().clone();
+    let offer = match (text.as_deref(), path.as_deref()) {
+        (Some(text), None) => Offer {
+            sender,
+            sender_id: Some(s.id.clone()),
+            kind: "text".into(),
+            name: "文本.txt".into(),
+            size: text.len() as u64,
+        },
         (None, Some(path)) => {
-            let file = tokio::fs::File::open(&path).await.map_err(err)?;
-            let metadata = file.metadata().await.map_err(err)?;
+            let metadata = tokio::fs::metadata(path).await.map_err(err)?;
             if !metadata.is_file() {
                 return Err("仅支持普通文件，请将文件夹打包后发送".into());
             }
-            let offer = Offer {
-                sender: s.device.name.clone(),
+            Offer {
+                sender,
+                sender_id: Some(s.id.clone()),
                 kind: "file".into(),
-                name: Path::new(&path)
+                name: Path::new(path)
                     .file_name()
                     .and_then(|v| v.to_str())
                     .ok_or("文件名无效")?
                     .into(),
                 size: metadata.len(),
-            };
-            offer.validate()?;
-            (offer, reqwest::Body::wrap_stream(ReaderStream::new(file)))
+            }
         }
         _ => return Err("请选择文本或文件".into()),
     };
+    offer.validate()?;
     let id = Uuid::new_v4().to_string();
     let mut local_offer = offer.clone();
     local_offer.sender = connection.device.name.clone();
-    s.record(&id, &local_offer, "send");
-    s.update(&id, 0, "waiting", None);
-    let result = tokio::select! { _ = s.cancel.cancelled() => Err("已关闭局域网传输".into()), result = tokio::time::timeout(TRANSFER_TTL, async {
-        let permit: Permit = small_json(connection.client.post(format!("{}/v1/offers", connection.base)).timeout(OFFER_TTL + Duration::from_secs(10)).json(&offer).send().await.map_err(err)?).await?;
-        if Uuid::parse_str(&permit.id).is_err() || Uuid::parse_str(&permit.token).is_err() { return Err("对方返回无效的传输凭证".into()); }
-        s.update(&id, 0, "transferring", None);
-        // Track streamed bytes without buffering the file in memory.
-        let weak = Arc::downgrade(&s); let progress_id = id.clone(); let mut sent = 0u64;
-        let stream = body.into_data_stream().map_ok(move |chunk| { sent += chunk.len() as u64; if let Some(s) = weak.upgrade() { s.update(&progress_id, sent, "transferring", None); } chunk });
-        let response = connection.client.put(format!("{}/v1/upload/{}", connection.base, permit.id)).bearer_auth(permit.token).header(reqwest::header::CONTENT_LENGTH, offer.size).body(reqwest::Body::wrap_stream(stream)).send().await.map_err(err)?;
+    local_offer.sender_id = Some(connection.device.id.clone());
+    s.inner.lock().unwrap().record(
+        &id,
+        &local_offer,
+        "send",
+        "queued",
+        text.as_deref()
+            .map(|text| text.chars().take(2000).collect()),
+    );
+    let cancel = CancellationToken::new();
+    let result = tokio::select! {
+        _ = s.cancel.cancelled() => Err("已关闭局域网传输".into()),
+        result = async {
+            let _permit = s.send_slots.acquire().await.map_err(err)?;
+            let body = if let Some(path) = path.as_deref() {
+                let file = tokio::fs::File::open(path).await.map_err(err)?;
+                let metadata = file.metadata().await.map_err(err)?;
+                if !metadata.is_file() || metadata.len() != offer.size {
+                    return Err("文件已更改，请重新选择后发送".into());
+                }
+                reqwest::Body::wrap_stream(ReaderStream::new(file))
+            } else {
+                reqwest::Body::from(text.as_deref().unwrap_or_default().to_owned())
+            };
+            s.update(&id, 0, "waiting", None);
+            tokio::time::timeout(TRANSFER_TTL, upload_to_peer(s, &connection, &id, &offer, body, &cancel))
+                .await.unwrap_or_else(|_| Err("传输超时".into()))
+        } => result,
+    };
+    s.inner.lock().unwrap().transfers.remove(&id);
+    let source_path = result.is_ok().then_some(source_path).flatten();
+    history::finish(
+        s,
+        &id,
+        text.as_deref(),
+        source_path,
+        result.as_ref().err().cloned(),
+    )
+    .await;
+    result
+}
+
+async fn upload_to_peer(
+    s: &Arc<Service>,
+    connection: &Connection,
+    id: &str,
+    offer: &Offer,
+    body: reqwest::Body,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let response = connection
+        .client
+        .post(format!("{}/v1/offers", connection.base))
+        .timeout(OFFER_TTL + Duration::from_secs(10))
+        .json(&offer)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() && !e.is_connect() {
+                TRANSFER_EXPIRED.into()
+            } else {
+                err(e)
+            }
+        })?;
+    let permit: Permit = match response.status() {
+        StatusCode::FORBIDDEN => return Err(TRANSFER_REJECTED.into()),
+        StatusCode::REQUEST_TIMEOUT => return Err(TRANSFER_EXPIRED.into()),
+        StatusCode::SERVICE_UNAVAILABLE => return Err("对方已关闭接收或确认已中断".into()),
+        _ => small_json(response).await?,
+    };
+    if Uuid::parse_str(&permit.id).is_err() || Uuid::parse_str(&permit.token).is_err() {
+        return Err("对方返回无效的传输凭证".into());
+    }
+    if offer.kind == "file" {
+        s.inner.lock().unwrap().transfers.insert(
+            id.to_owned(),
+            Transfer {
+                cancel: cancel.clone(),
+                sender: None,
+            },
+        );
+    }
+    s.update(id, 0, "transferring", None);
+    // Track streamed bytes without buffering the file in memory.
+    let weak = Arc::downgrade(s);
+    let progress_id = id.to_owned();
+    let mut sent = 0u64;
+    let stream = body.into_data_stream().map_ok(move |chunk| {
+        sent += chunk.len() as u64;
+        if let Some(s) = weak.upgrade() {
+            s.update(&progress_id, sent, "transferring", None);
+        }
+        chunk
+    });
+    let url = format!("{}/v1/upload/{}", connection.base, permit.id);
+    let upload = async {
+        let response = connection
+            .client
+            .put(&url)
+            .bearer_auth(&permit.token)
+            .header(reqwest::header::CONTENT_LENGTH, offer.size)
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await
+            .map_err(err)?;
+        if response.status() == StatusCode::CONFLICT {
+            return Err(TRANSFER_CANCELLED.into());
+        }
         let _: bool = small_json(response).await?;
         Ok::<(), String>(())
-    }) => result.unwrap_or_else(|_| Err("传输超时".into())) };
-    match result {
-        Ok(()) => {
-            s.update(&id, offer.size, "completed", None);
-            Ok(())
-        }
-        Err(e) => {
-            let transferred = s
-                .inner
-                .lock()
-                .unwrap()
-                .records
-                .iter()
-                .find(|r| r.id == id)
-                .map_or(0, |r| r.transferred);
-            s.update(&id, transferred, "failed", Some(e.clone()));
-            Err(e)
+    };
+    tokio::pin!(upload);
+    tokio::select! {
+        result = &mut upload => result,
+        _ = cancel.cancelled() => {
+            let request = connection.client.delete(&url).bearer_auth(&permit.token).timeout(Duration::from_secs(3)).send();
+            tokio::select! {
+                result = &mut upload => result,
+                response = request => match response {
+                    Ok(response) if response.status() == StatusCode::FORBIDDEN => upload.await,
+                    _ => Err(TRANSFER_CANCELLED.into()),
+                }
+            }
         }
     }
 }
@@ -897,6 +1312,7 @@ mod tests {
     fn offers_are_bounded() {
         let mut offer = Offer {
             sender: "Test".into(),
+            sender_id: None,
             kind: "text".into(),
             name: "文本.txt".into(),
             size: MAX_TEXT,
@@ -911,6 +1327,16 @@ mod tests {
         assert!(offer.validate().is_err());
         offer.kind = "folder".into();
         assert!(offer.validate().is_err());
+    }
+
+    #[test]
+    fn shared_device_name_fits_discovery_fields() {
+        let name = "🚀".repeat(80);
+        assert!(valid_name(&name));
+        let (first, second) = name_parts(&name);
+        assert!("name=".len() + first.len() <= u8::MAX as usize);
+        assert!("name2=".len() + second.len() <= u8::MAX as usize);
+        assert_eq!(format!("{first}{second}"), name);
     }
 }
 

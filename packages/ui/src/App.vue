@@ -4,7 +4,7 @@ import { appName } from "./branding";
 import { errorMessage } from "./utils";
 import { clientSessionManager, archiveKeyFor } from "./features/sync/clientSessionManager";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { native, type Unlisten } from "./platform/native";
+import { native, type DroppedFiles, type Unlisten } from "./platform/native";
 import { DEFAULT_AUTO_RECEIVE_CLIPBOARD, DEFAULT_AUTO_UPLOAD_LIMIT_MB, DEFAULT_EXCLUDE_PATTERNS, DEFAULT_WATCH_CLIPBOARD } from "./config";
 import { LoaderCircle } from "lucide-vue-next";
 import WorkspaceLayout from "./components/WorkspaceLayout.vue";
@@ -69,9 +69,12 @@ import type {
   SyncConfig,
 } from "./types";
 
-defineProps<{ mobileSettingsSections?: MobileSettingsSection[] }>();
+const props = defineProps<{
+  mobileSettingsSections?: MobileSettingsSection[];
+  handleFileDrop?: (picked: DroppedFiles) => boolean;
+}>();
 
-useFileDropUpload();
+useFileDropUpload(picked => props.handleFileDrop?.(picked) ?? false);
 
 watch(appName, (name) => { document.title = name; }, { immediate: true });
 
