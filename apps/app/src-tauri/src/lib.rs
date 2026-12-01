@@ -95,6 +95,7 @@ pub fn run() {
             lan::history::native_lan_history_devices,
             lan::history::native_lan_history_mark_read,
             lan::history::native_lan_history_page,
+            lan::history::native_lan_history_text,
             lan::history::native_lan_history_delete,
             lan::native_lan_connect,
             lan::native_lan_decide,

@@ -249,6 +249,7 @@ struct Service {
     name: Mutex<String>,
     root: PathBuf,
     history: Arc<history::HistoryStore>,
+    history_location: history::HistoryLocation,
     inner: Mutex<Inner>,
     send_slots: Semaphore,
     receiver: tokio::sync::Mutex<Option<Arc<Receiver>>>,
@@ -274,19 +275,26 @@ fn prune(inner: &mut Inner) {
     inner.pending.retain(|_, p| p.expires > Instant::now());
 }
 impl Service {
-    fn new(id: String, name: String, root: PathBuf, history: Arc<history::HistoryStore>) -> Self {
-        Self {
+    fn new(
+        id: String,
+        name: String,
+        root: PathBuf,
+        history: Arc<history::HistoryStore>,
+    ) -> Result<Self, String> {
+        let history_location = history::HistoryLocation::new(&root, &id)?;
+        Ok(Self {
             id,
             name: Mutex::new(name),
             root,
             history,
+            history_location,
             inner: Mutex::new(Inner::default()),
             send_slots: Semaphore::new(MAX_TASKS),
             receiver: tokio::sync::Mutex::new(None),
             cancel: CancellationToken::new(),
             discovery: Mutex::new(None),
             discovery_error: Mutex::new(None),
-        }
+        })
     }
 
     fn local_device(&self, receiver: &Receiver) -> Device {
@@ -431,16 +439,13 @@ async fn prepare(
         return Ok(service.clone());
     }
     let root = app.path().app_local_data_dir().map_err(err)?.join("lan");
-    tokio::fs::create_dir_all(root.join("inbox"))
-        .await
-        .map_err(err)?;
-    history::clean_inbox(&root).await?;
     let service = Arc::new(Service::new(
         id,
         name.trim().into(),
         root,
         state.history.clone(),
-    ));
+    )?);
+    history::clean_partial_files(&service.history_location).await?;
     match discovery::start(&service) {
         Ok(discovery) => *service.discovery.lock().unwrap() = Some(discovery),
         Err(e) => {
@@ -740,11 +745,12 @@ pub(crate) async fn native_lan_decide(
         .map_err(|_| "发送方已断开连接".to_string())
 }
 
-// Files are never named by a remote path. A unique directory prevents collisions.
+#[cfg(test)]
 struct PartialDirectory {
     path: PathBuf,
     committed: bool,
 }
+#[cfg(test)]
 impl Drop for PartialDirectory {
     fn drop(&mut self) {
         if !self.committed {
@@ -870,7 +876,7 @@ async fn process_upload(
         received
     };
     let result = match received {
-        Ok((record, cleanup)) => history::commit_received(s, record, cleanup).await,
+        Ok((record, payload)) => history::commit_received(s, record, payload).await,
         Err(e) => Err(e),
     };
     match result {
@@ -888,26 +894,51 @@ async fn process_upload(
         }
     }
 }
+struct PartialFile {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+enum ReceivedPayload {
+    Text(String),
+    File(PartialFile),
+}
+
 async fn receive(
     s: &Service,
     id: &str,
     offer: &Offer,
     body: Body,
-) -> Result<(Record, PartialDirectory), String> {
-    let inbox = s.root.join("inbox");
-    let directory = inbox.join(".partial").join(id);
-    tokio::fs::create_dir_all(&directory).await.map_err(err)?;
-    let cleanup = PartialDirectory {
-        path: directory.clone(),
-        committed: false,
+) -> Result<(Record, ReceivedPayload), String> {
+    let mut staged = if offer.kind == "file" {
+        let directory = s.history_location.partial();
+        tokio::fs::create_dir_all(&directory).await.map_err(err)?;
+        let path = directory.join(format!("{id}.part"));
+        let file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .await
+            .map_err(err)?;
+        Some((
+            file,
+            PartialFile {
+                path,
+                committed: false,
+            },
+        ))
+    } else {
+        None
     };
-    let partial = directory.join("content.part");
-    let mut file = tokio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&partial)
-        .await
-        .map_err(err)?;
+    let mut text = Vec::new();
     let mut stream = body.into_data_stream();
     let mut transferred = 0u64;
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), stream.next())
@@ -921,44 +952,26 @@ async fn receive(
         if transferred > offer.size {
             return Err("发送内容超过声明大小".into());
         }
-        file.write_all(&chunk).await.map_err(err)?;
+        if let Some((file, _)) = staged.as_mut() {
+            file.write_all(&chunk).await.map_err(err)?;
+        } else {
+            text.extend_from_slice(&chunk);
+        }
         s.update(id, transferred, "transferring", None);
     }
     if transferred != offer.size {
         return Err("内容未接收完整，请重新发送".into());
     }
-    file.flush().await.map_err(err)?;
-    file.sync_all().await.map_err(err)?;
-    drop(file);
-    let text = if offer.kind == "text" {
-        Some(
-            tokio::fs::read_to_string(&partial)
-                .await
-                .map_err(err)?
-                .chars()
-                .take(2000)
-                .collect(),
-        )
+    let payload = if let Some((mut file, partial)) = staged {
+        file.flush().await.map_err(err)?;
+        file.sync_all().await.map_err(err)?;
+        drop(file);
+        ReceivedPayload::File(partial)
     } else {
-        None
+        ReceivedPayload::Text(String::from_utf8(text).map_err(err)?)
     };
-    let content = directory.join("files");
-    tokio::fs::create_dir_all(&content).await.map_err(err)?;
-    let destination = content.join(&offer.name);
-    tokio::fs::rename(&partial, &destination)
-        .await
-        .map_err(err)?;
-    let mut record = s.final_record(id, None).ok_or("传输记录不存在")?;
-    record.path = Some(
-        inbox
-            .join(id)
-            .join("files")
-            .join(&offer.name)
-            .to_string_lossy()
-            .into_owned(),
-    );
-    record.text = text;
-    Ok((record, cleanup))
+    let record = s.final_record(id, None).ok_or("传输记录不存在")?;
+    Ok((record, payload))
 }
 
 // Parse literal IPs only: a manual address must never become an arbitrary URL.

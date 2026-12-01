@@ -141,7 +141,7 @@ async function markConversationRead() {
     || document.hidden || !document.hasFocus() || markingRead.has(latestId)) return;
   markingRead.add(latestId);
   try {
-    await invoke('native_lan_history_mark_read', { key, latestId });
+    await invoke('native_lan_history_mark_read', { deviceId, key, latestId });
     await loadDevices();
   } catch (e) {
     historyError.value = `更新未读消息失败：${message(e)}`;
@@ -163,20 +163,21 @@ watch([visible, () => selected.value?.key, () => conversationRecords.value[0]?.i
   }
 });
 async function loadDevices() {
+  if (!deviceId) return;
   const request = ++deviceListRequest;
   try {
-    const devices = await invoke<LanHistoryDevice[]>('native_lan_history_devices');
+    const devices = await invoke<LanHistoryDevice[]>('native_lan_history_devices', { deviceId });
     if (request === deviceListRequest) savedDevices.value = devices;
   } catch (e) {
     if (visible.value && request === deviceListRequest) historyError.value = `读取设备记录失败：${message(e)}`;
   }
 }
-watch(() => snapshot.value.historyRevision, () => { void loadDevices(); }, { immediate: true });
+watch(() => snapshot.value.historyRevision, () => { void loadDevices(); });
 async function loadPage(key: string, cursor: number | null, selection: number) {
   historyLoading.value = true;
   historyError.value = '';
   try {
-    const page = await invoke<LanHistoryPage>('native_lan_history_page', { key, cursor });
+    const page = await invoke<LanHistoryPage>('native_lan_history_page', { deviceId, key, cursor });
     if (selection !== historySelection) return;
     savedRecords.value = cursor === null ? page.records : [...savedRecords.value, ...page.records];
     nextCursor.value = page.nextCursor;
@@ -484,7 +485,7 @@ async function deleteMessage() {
   if (!request || deleting.value) return;
   deleting.value = true;
   try {
-    await invoke('native_lan_history_delete', { key: request.key, id: request.record.id });
+    await invoke('native_lan_history_delete', { deviceId, key: request.key, id: request.record.id });
     deleteRequest.value = undefined;
     expandedText.delete(request.record.id);
     if (selected.value?.key === request.key) {
@@ -507,9 +508,10 @@ async function copyRecord(record: LanRecord) {
   catch (e) { error.value = message(e); }
 }
 async function readText(record: LanRecord) {
-  return expandedText.get(record.id) ?? (record.path
-    ? new TextDecoder().decode(await native.readFile(record.path, 0, record.size))
-    : record.text ?? '');
+  const expanded = expandedText.get(record.id);
+  if (expanded !== undefined) return expanded;
+  if (hasFullText(record)) return record.text ?? '';
+  return invoke<string>('native_lan_history_text', { deviceId, key: recordKey(record), id: record.id });
 }
 async function expandText(record: LanRecord) {
   try { expandedText.set(record.id, await readText(record)); }
@@ -518,23 +520,47 @@ async function expandText(record: LanRecord) {
 function hasFullText(record: LanRecord) {
   return record.text != null && textEncoder.encode(record.text).length === record.size;
 }
+function canReadText(record: LanRecord) {
+  return record.text != null && (hasFullText(record) || canDelete(record));
+}
+function canSave(record: LanRecord) {
+  return record.direction === 'receive' && (Boolean(record.path)
+    || (record.kind === 'text' && record.status === 'completed' && canReadText(record)));
+}
 async function save(record: LanRecord) {
-  if (!record.path || exportBusy.value) return;
+  if (!canSave(record) || exportBusy.value) return;
   exportBusy.value = record.id;
+  let staged: string | undefined;
   try {
     const destination = await native.selectSaveTarget(true, record.name);
     if (!destination) return;
-    await native.copyFile(record.path, destination.value, destination.kind === 'documentTree' ? record.name : undefined);
+    const name = destination.kind === 'documentTree' ? record.name : undefined;
+    if (record.path) {
+      await native.copyFile(record.path, destination.value, name);
+    } else {
+      const bytes = textEncoder.encode(await readText(record));
+      if (destination.kind === 'path') {
+        await native.writeFile(destination.value, bytes, false);
+      } else {
+        const { appDir } = await native.getPaths();
+        staged = `${appDir}/lan/outbox/${crypto.randomUUID()}.txt`;
+        await native.writeFile(staged, bytes, false);
+        await native.copyFile(staged, destination.value, name);
+      }
+    }
     showNotification({ message: '已保存', tone: 'success' });
   } catch (e) { error.value = message(e); }
-  finally { exportBusy.value = ''; }
+  finally {
+    if (staged) await native.removeFile(staged).catch(() => undefined);
+    exportBusy.value = '';
+  }
 }
 onMounted(async () => {
   window.addEventListener('focus', markConversationRead);
   document.addEventListener('visibilitychange', markConversationRead);
   try { await readIdentity(); }
   catch (e) { error.value = message(e); }
-  await refresh();
+  await Promise.all([loadDevices(), refresh()]);
   let autoStart = false;
   try { autoStart = localStorage.getItem(preferenceKey) === 'true'; } catch { /* Optional preference. */ }
   if (disposed) return;
@@ -693,10 +719,10 @@ onBeforeUnmount(() => {
             <p v-if="record.error" class="lan-error">{{ record.error }}</p>
             <div v-if="record.path || record.text != null || canDelete(record) || snapshot.cancellable.includes(record.id)" class="row wrap">
               <template v-if="record.kind === 'text'">
-                <SButton v-if="record.path && !hasFullText(record) && !expandedText.has(record.id)" size="small" text @click="expandText(record)">查看全文</SButton>
-                <SButton v-if="record.path || hasFullText(record)" size="small" text @click="copyRecord(record)"><Copy :size="14" aria-hidden="true" />复制文本</SButton>
+                <SButton v-if="canReadText(record) && !hasFullText(record) && !expandedText.has(record.id)" size="small" text @click="expandText(record)">查看全文</SButton>
+                <SButton v-if="canReadText(record)" size="small" text @click="copyRecord(record)"><Copy :size="14" aria-hidden="true" />复制文本</SButton>
               </template>
-              <SButton v-if="record.direction === 'receive' && record.path" size="small" text :disabled="Boolean(exportBusy)" @click="save(record)"><Download :size="14" aria-hidden="true" />另存为</SButton>
+              <SButton v-if="canSave(record)" size="small" text :disabled="Boolean(exportBusy)" @click="save(record)"><Download :size="14" aria-hidden="true" />另存为</SButton>
               <SButton v-if="record.kind === 'file' && record.status === 'completed' && record.path && !isMobile" size="small" text @click="reveal(record)"><FolderOpen :size="14" aria-hidden="true" />打开所在目录</SButton>
               <SButton v-if="snapshot.cancellable.includes(record.id)" size="small" text :disabled="cancelling.has(record.id)" @click="cancelTransfer(record)">取消传输</SButton>
               <SButton v-if="canDelete(record)" size="small" text @click="deleteRequest = { key: selected.key, record }"><Trash2 :size="14" aria-hidden="true" />删除消息</SButton>

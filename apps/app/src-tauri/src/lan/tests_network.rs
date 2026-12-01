@@ -9,7 +9,7 @@ impl Fixture {
     async fn new() -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let root = std::env::temp_dir().join(format!("cliproam-lan-test-{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(root.join("inbox")).await.unwrap();
+        tokio::fs::create_dir_all(&root).await.unwrap();
         let cert = rcgen::generate_simple_self_signed(vec!["cliproam.local".into()]).unwrap();
         let certificate = cert.cert.der().to_vec();
         let tls = axum_server::tls_rustls::RustlsConfig::from_der(
@@ -20,12 +20,15 @@ impl Fixture {
         .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let service = Arc::new(Service::new(
-            Uuid::new_v4().to_string(),
-            "测试设备".into(),
-            root,
-            Arc::default(),
-        ));
+        let service = Arc::new(
+            Service::new(
+                Uuid::new_v4().to_string(),
+                "测试设备".into(),
+                root,
+                Arc::default(),
+            )
+            .unwrap(),
+        );
         {
             let mut slot = service.receiver.lock().await;
             start_receiver(&service, &mut slot, code(&certificate), listener, tls).unwrap();
@@ -129,7 +132,7 @@ fn https_text_and_large_file_round_trip_with_consent() {
             .service
             .history
             .page(
-                &receiver.service.root,
+                &receiver.service.history_location,
                 &format!("device:{}", sender.service.id),
                 None,
             )
@@ -141,10 +144,26 @@ fn https_text_and_large_file_round_trip_with_consent() {
             .unwrap();
         assert_eq!(record.peer_id.as_deref(), Some(sender.service.id.as_str()));
         assert_eq!(record.text.as_deref(), Some("你好，局域网！"));
+        assert!(record.path.is_none());
+        let conversation = receiver
+            .service
+            .root
+            .join("history")
+            .join(format!("{}_{}", receiver.service.id, sender.service.id));
         assert_eq!(
-            tokio::fs::read(record.path.unwrap()).await.unwrap(),
-            "你好，局域网！".as_bytes()
+            receiver
+                .service
+                .history
+                .text(
+                    &receiver.service.history_location,
+                    &format!("device:{}", sender.service.id),
+                    &receipt_id,
+                )
+                .unwrap(),
+            "你好，局域网！"
         );
+        assert!(conversation.join("message.jsonl").is_file());
+        assert!(!conversation.join(&receipt_id).exists());
         // Larger than Axum's default body limit and our metadata limit. Use an
         // internal metadata filename to ensure payloads cannot overwrite receipts.
         let source = sender.service.root.join("receipt.json");
@@ -169,7 +188,7 @@ fn https_text_and_large_file_round_trip_with_consent() {
             .service
             .history
             .page(
-                &sender.service.root,
+                &sender.service.history_location,
                 &format!("device:{}", receiver.service.id),
                 None,
             )
@@ -182,18 +201,12 @@ fn https_text_and_large_file_round_trip_with_consent() {
         );
         assert_eq!(sent_file.size, content.len() as u64);
         assert_eq!(
-            tokio::fs::read(
-                receiver
-                    .service
-                    .root
-                    .join("inbox")
-                    .join(id)
-                    .join("files/receipt.json")
-            )
-            .await
-            .unwrap(),
+            tokio::fs::read(conversation.join("files/receipt.json"))
+                .await
+                .unwrap(),
             content
         );
+        assert!(!conversation.join(&id).exists());
     });
 }
 
@@ -309,7 +322,7 @@ fn pending_file_does_not_block_other_files_or_queued_text() {
                 receiver
                     .service
                     .history
-                    .page(&receiver.service.root, &key, None)
+                    .page(&receiver.service.history_location, &key, None)
                     .unwrap()
                     .records
                     .len(),
@@ -389,7 +402,7 @@ fn disabling_receive_keeps_outgoing_connection_and_transfer() {
                 .service
                 .history
                 .page(
-                    &sender.service.root,
+                    &sender.service.history_location,
                     &format!("device:{}", receiver.service.id),
                     None
                 )
@@ -498,7 +511,7 @@ fn cancelling_a_file_stops_upload_and_removes_partial_content() {
                 .service
                 .history
                 .page(
-                    &receiver.service.root,
+                    &receiver.service.history_location,
                     &format!("device:{}", sender.service.id),
                     None,
                 )
@@ -510,11 +523,11 @@ fn cancelling_a_file_stops_upload_and_removes_partial_content() {
             assert_eq!(record.status, "cancelled");
             assert!(!receiver
                 .service
-                .root
-                .join("inbox/.partial")
-                .join(&id)
+                .history_location
+                .partial()
+                .join(format!("{id}.part"))
                 .exists());
-            assert!(!receiver.service.root.join("inbox").join(&id).exists());
+            assert!(record.path.is_none());
         }
     });
 }
@@ -534,13 +547,18 @@ fn rejection_and_expired_permits_never_write_files() {
         });
         let id = receiver.decide(false).await;
         assert_eq!(task.await.unwrap().unwrap_err(), TRANSFER_REJECTED);
-        assert!(!receiver.service.root.join("inbox").join(&id).exists());
+        assert!(!receiver
+            .service
+            .history_location
+            .partial()
+            .join(format!("{id}.part"))
+            .exists());
         for (side, peer) in [(&receiver, &sender), (&sender, &receiver)] {
             let history = side
                 .service
                 .history
                 .page(
-                    &side.service.root,
+                    &side.service.history_location,
                     &format!("device:{}", peer.service.id),
                     None,
                 )
@@ -592,7 +610,12 @@ fn rejection_and_expired_permits_never_write_files() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert!(!receiver.service.root.join("inbox").join(id).exists());
+        assert!(!receiver
+            .service
+            .history_location
+            .partial()
+            .join(format!("{id}.part"))
+            .exists());
     });
 }
 
@@ -646,8 +669,13 @@ fn truncated_upload_is_cleaned_and_permit_is_single_use() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(
-            !receiver.service.root.join("inbox").join(&id).exists(),
-            "partial directory must be removed"
+            !receiver
+                .service
+                .history_location
+                .partial()
+                .join(format!("{id}.part"))
+                .exists(),
+            "temporary file must be removed"
         );
         let response = connection
             .client
@@ -756,17 +784,20 @@ fn permits_require_the_approved_ip_and_token() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let history = receiver
+            .service
+            .history
+            .page(&receiver.service.history_location, "legacy:sender", None)
+            .unwrap();
+        let record = history
+            .records
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap();
         assert_eq!(
-            tokio::fs::read(
-                receiver
-                    .service
-                    .root
-                    .join("inbox")
-                    .join(id)
-                    .join("files/safe.txt")
-            )
-            .await
-            .unwrap(),
+            tokio::fs::read(record.path.as_ref().unwrap())
+                .await
+                .unwrap(),
             b"yes"
         );
     });
