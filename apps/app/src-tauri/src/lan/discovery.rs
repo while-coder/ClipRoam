@@ -64,7 +64,7 @@ mod implementation {
             Ok(events) => events,
             Err(e) => {
                 let _ = daemon.shutdown();
-                return Err(e);
+                return Err(err(e));
             }
         };
         let weak = Arc::downgrade(service);
