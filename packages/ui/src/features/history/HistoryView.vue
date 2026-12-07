@@ -911,6 +911,7 @@ defineExpose({ focusSearch, focusSearchInput, currentPage, openEntryPreview });
 <style scoped>
 .history-workspace { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; min-width: 0; }
 .history-workspace.with-favorite-folders { grid-template-columns: var(--folder-panel-width, 190px) minmax(0, 1fr); }
+.history-item :deep(.entry-content) { display: block; white-space: nowrap; text-overflow: ellipsis; }
 .entry-folder-path { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toolbar { container: history-toolbar / inline-size; }
 .history-refresh.s-button { flex: none; width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 5px; }
