@@ -8,3 +8,9 @@
 "文件" = "文件";
 "同步文本" = "同步文本";
 "同步文件" = "同步文件";
+"同步通知到 ClipRoam" = "同步通知到 随心贴";
+"将通知的标题、副标题和正文同步到当前登录的 ClipRoam 账号。" = "将通知的标题、副标题和正文同步到当前登录的随心贴账号。";
+"同步通知 ${notificationTitle} ${notificationSubtitle} ${notificationBody} 到 ClipRoam" = "同步通知 ${notificationTitle} ${notificationSubtitle} ${notificationBody} 到 随心贴";
+"标题" = "标题";
+"副标题" = "副标题";
+"正文" = "正文";

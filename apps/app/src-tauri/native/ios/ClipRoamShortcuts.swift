@@ -19,13 +19,52 @@ struct SyncTextToClipRoam: AppIntent {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ShortcutSession.failure("没有收到文本，请将自动化的“快捷指令输入”连接到“文本”参数")
         }
+        try await ShortcutTextUpload.send(text)
+        return .result()
+    }
+}
+
+@available(iOS 27.0, *)
+struct SyncNotificationToClipRoam: AppIntent {
+    static var title: LocalizedStringResource = "同步通知到 ClipRoam"
+    static var description = IntentDescription("将通知的标题、副标题和正文同步到当前登录的 ClipRoam 账号。")
+    static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+
+    @Parameter(title: "标题")
+    var notificationTitle: String?
+
+    @Parameter(title: "副标题")
+    var notificationSubtitle: String?
+
+    @Parameter(title: "正文")
+    var notificationBody: String?
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("同步通知 \(\.$notificationTitle) \(\.$notificationSubtitle) \(\.$notificationBody) 到 ClipRoam")
+    }
+
+    func perform() async throws -> some IntentResult {
+        let parts = [notificationTitle, notificationSubtitle, notificationBody]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !parts.isEmpty else {
+            throw ShortcutSession.failure("没有收到通知内容，请将通知的标题、副标题或正文连接到对应参数")
+        }
+        try await ShortcutTextUpload.send(parts.joined(separator: "\n"))
+        return .result()
+    }
+}
+
+@available(iOS 15.0, *)
+private enum ShortcutTextUpload {
+    static func send(_ text: String) async throws {
         let account = try ShortcutSession.load()
         let payload: [String: Any] = ["text": text]
         let body = try JSONSerialization.data(withJSONObject: payload)
         guard body.count <= 16 * 1024 * 1024 else { throw ShortcutSession.failure("文本超过上传大小限制") }
         let data = try await ShortcutSession.request(url: account.endpoint(), token: account.uploadToken, method: "POST", body: body)
         try ShortcutSession.checkUploadResult(data)
-        return .result()
     }
 }
 

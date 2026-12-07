@@ -278,7 +278,7 @@ private struct ShortcutArgs: Decodable {
 }
 
 private struct ShortcutLinkArgs: Decodable {
-    let url: String
+    let url: String?
 }
 
 private final class SharePlugin: Plugin {
@@ -289,21 +289,27 @@ private final class SharePlugin: Plugin {
         invoke.resolve()
     }
 
-    @objc func addSmsShortcut(_ invoke: Invoke) throws {
-        guard #available(iOS 27.0, *) else {
-            invoke.reject("快速添加短信自动同步需要 iOS 27 或更新版本")
-            return
-        }
+    @objc func openShortcuts(_ invoke: Invoke) throws {
         let args = try invoke.parseArgs(ShortcutLinkArgs.self)
-        guard let parts = URLComponents(string: args.url), parts.scheme == "https",
-              parts.host?.lowercased() == "www.icloud.com", parts.port == nil,
-              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              parts.path.range(of: "^/shortcuts/[a-fA-F0-9]{32}/?$", options: .regularExpression) != nil,
-              let url = parts.url else { throw ShortcutSession.failure("快捷指令分享链接无效") }
+        let url: URL
+        if let template = args.url {
+            guard #available(iOS 27.0, *) else {
+                invoke.reject("快速添加短信自动同步需要 iOS 27 或更新版本")
+                return
+            }
+            guard let parts = URLComponents(string: template), parts.scheme == "https",
+                  parts.host?.lowercased() == "www.icloud.com", parts.port == nil,
+                  parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+                  parts.path.range(of: "^/shortcuts/[a-fA-F0-9]{32}/?$", options: .regularExpression) != nil,
+                  let shareURL = parts.url else { throw ShortcutSession.failure("快捷指令分享链接无效") }
+            url = shareURL
+        } else {
+            url = URL(string: "shortcuts://")!
+        }
         DispatchQueue.main.async {
             UIApplication.shared.open(url, options: [:]) { opened in
                 if opened { invoke.resolve() }
-                else { invoke.reject("无法打开快捷指令，请确认已安装系统“快捷指令”App") }
+                else { invoke.reject("请确认已安装系统“快捷指令”App") }
             }
         }
     }

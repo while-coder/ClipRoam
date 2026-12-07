@@ -13,13 +13,14 @@ import { invoke, addPluginListener } from "@tauri-apps/api/core";
 import { native, type DroppedFiles } from "@cliproam/ui/native";
 import { initializeBossKey } from "./features/settings/bossKey";
 import { initializeStickyDesktop } from "./features/sticky/stickyWindows";
-import { iosShortcutsAvailable, initializeIosShortcuts } from "./features/shortcuts/iosShortcuts";
+import { iosShortcutsAvailable, iosUsesShortcutAutomations, initializeIosShortcuts } from "./features/shortcuts/iosShortcuts";
 import { initializeIosWidget } from "./features/sticky/iosWidget";
 import { initializeAndroidWidget } from "./features/sticky/androidWidget";
 import { initializeAndroidSms } from "./features/shortcuts/androidSms";
 
 const mobileSettingsSections = computed(() => iosShortcutsAvailable.value ? [
-  { id: "ios-shortcuts", title: "快捷指令", description: "短信自动同步、文本与文件上传" },
+  { id: "ios-shortcuts", title: "快捷指令", description: iosUsesShortcutAutomations.value
+    ? "短信与通知自动同步、文本与文件上传" : "短信自动同步、文本与文件上传" },
 ] : []);
 
 const sharedApp = ref<InstanceType<typeof SharedApp>>();

@@ -8,3 +8,9 @@
 "文件" = "Files";
 "同步文本" = "Sync Text";
 "同步文件" = "Sync Files";
+"同步通知到 ClipRoam" = "Sync Notification to ClipRoam";
+"将通知的标题、副标题和正文同步到当前登录的 ClipRoam 账号。" = "Sync the title, subtitle, and body of a notification to your signed-in ClipRoam account.";
+"同步通知 ${notificationTitle} ${notificationSubtitle} ${notificationBody} 到 ClipRoam" = "Sync notification ${notificationTitle} ${notificationSubtitle} ${notificationBody} to ClipRoam";
+"标题" = "Title";
+"副标题" = "Subtitle";
+"正文" = "Body";
