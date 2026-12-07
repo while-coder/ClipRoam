@@ -40,6 +40,11 @@ test("iOS preparation embeds and signs WidgetKit alongside existing extensions",
   }
   assert.ok(fs.readFileSync(path.join(directory, "ClipRoamWidget/en.lproj/Localizable.strings"), "utf8")
     .includes('"ClipRoam 便签" = "ClipRoam Notes";'));
+  for (const locale of ["zh-Hans", "zh-Hant"]) {
+    const strings = fs.readFileSync(path.join(directory, "ClipRoamWidget", `${locale}.lproj`, "Localizable.strings"), "utf8");
+    assert.match(strings, /^"便签" = "随心贴";$/m);
+    assert.match(strings, /^"ClipRoam 便签" = "随心贴";$/m);
+  }
   // Both builds must use the same account/cache implementation.
   assert.equal(fs.readFileSync(path.join(directory, "ClipRoamWidget/StickyWidgetStore.swift"), "utf8"),
     fs.readFileSync(path.join(__dirname, "../../share/plugin/ios/Sources/StickyWidgetStore.swift"), "utf8"));
