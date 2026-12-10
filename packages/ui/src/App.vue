@@ -658,6 +658,7 @@ onBeforeUnmount(() => {
 
     <slot v-if="isQuickPaste" name="quick-paste"
       :register="registerQuickHistoryView"
+      :fetch-favorite-page="fetchFavoritePage"
       :bindings="{
         fetchHistoryPage, devicesById, currentTime, importingShare: false,
         activatingEntryIds, savingEntryId, ensureLocalFiles, removeEntries,
