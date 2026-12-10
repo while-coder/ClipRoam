@@ -106,7 +106,7 @@ internal object SmsSync {
         } catch (_: Exception) { /* Local credentials are already gone. */ }
         if (address == null || loginToken == null) return
         val tokenUrl = endpoint(address, "/shortcuts/token")
-        val credential = request(tokenUrl, loginToken, "POST")
+        val credential = request(tokenUrl, loginToken, "POST", JSONObject())
         val token = credential.getString("token")
         require(token.isNotBlank()) { "上传凭证为空" }
         write(stateFile(context), JSONObject().put("uploadUrl", uploadUrl)

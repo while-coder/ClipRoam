@@ -151,10 +151,10 @@ onBeforeUnmount(() => { disposed = true; });
           </button>
         </div>
         <dl class="device-details">
-          <div v-if="device.deviceBrand"><dt>设备品牌</dt><dd>{{ device.deviceBrand }}</dd></div>
-          <div><dt>设备型号</dt><dd>{{ device.deviceMarketName || device.deviceModel || '未知' }}</dd></div>
-          <div><dt>系统 / 浏览器</dt><dd>{{ device.platform }} · {{ device.osVersion || '未知' }}</dd></div>
-          <div><dt>应用版本</dt><dd>{{ device.appVersion || '未知' }}</dd></div>
+          <div><dt>设备品牌</dt><dd>{{ device.deviceBrand?.trim() || '未知' }}</dd></div>
+          <div><dt>设备型号</dt><dd>{{ device.deviceMarketName?.trim() || device.deviceModel?.trim() || '未知' }}</dd></div>
+          <div><dt>系统 / 浏览器</dt><dd>{{ device.platform.trim() || '未知' }} · {{ device.osVersion?.trim() || '未知' }}</dd></div>
+          <div><dt>应用版本</dt><dd>{{ device.appVersion?.trim() || '未知' }}</dd></div>
           <div class="device-id"><dt>设备 ID</dt><dd>{{ device.id }}</dd></div>
         </dl>
       </article>
@@ -184,11 +184,12 @@ onBeforeUnmount(() => { disposed = true; });
 .device-date { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; color: var(--color-secondary-text); font-size: 12px; line-height: 1.5; }
 .device-date time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .status-dot { width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
-.device-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, .7fr); gap: 4px 16px; margin: 8px 0 0; font-size: 13px; line-height: 1.5; }
-.device-details > div { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.device-details dt { flex-shrink: 0; color: var(--color-secondary-text); font-size: 12px; }
+.device-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1.5fr) minmax(0, 1fr); gap: 6px 16px; margin: 8px 0 0; font-size: 13px; line-height: 1.5; }
+.device-details > div { min-width: 0; }
+.device-details dt { color: var(--color-secondary-text); font-size: 12px; }
 .device-details dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
-.device-id { grid-column: 1 / -1; }
+.device-id { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; }
+.device-id dt { flex-shrink: 0; }
 .device-id dd { color: var(--color-secondary-text); font-family: ui-monospace, monospace; font-size: 12px; }
 .device-error { color: var(--sui-error); font-size: 13px; line-height: 1.6; }
 .device-remove { display: grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--color-secondary-text); cursor: pointer; touch-action: manipulation; transition: color 150ms, background-color 150ms; }
@@ -211,5 +212,6 @@ onBeforeUnmount(() => { disposed = true; });
   .device-list { padding: 12px; }
   .device-card { padding: 10px; }
   .device-details { grid-template-columns: minmax(0, 1fr); }
+  .device-details > div { display: grid; grid-template-columns: 7em minmax(0, 1fr); align-items: baseline; gap: 8px; }
 }
 </style>

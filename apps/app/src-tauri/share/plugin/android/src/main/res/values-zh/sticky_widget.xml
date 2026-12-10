@@ -1,5 +1,5 @@
 <resources>
-    <string name="sticky_widget_name">便签</string>
+    <string name="sticky_widget_name">随心贴</string>
     <string name="sticky_widget_description">在桌面查看同步便签</string>
     <string name="sticky_widget_refresh">刷新</string>
     <string name="sticky_widget_login">打开 App 登录后查看便签</string>

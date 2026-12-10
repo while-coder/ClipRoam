@@ -236,9 +236,6 @@ button:disabled, input:disabled, select:disabled { cursor: not-allowed; opacity:
   border-radius: 7px;
 }
 .titlebar-actions { align-self: stretch; gap: 8px; }
-/* 快捷粘贴窗口首行是整个标题行高度，拖拽条要填满整行，别留不可拖的空白 */
-.paste-drag-strip { height: 100%; min-height: 6px; cursor: grab; }
-.paste-drag-strip:active { cursor: grabbing; }
 .toolbar { position: relative; padding-top: 12px; padding-bottom: 9px; }
 .history-search-row { display: flex; align-items: center; gap: 4px; }
 .history-search-row .search-field { flex: 1; min-width: 0; }

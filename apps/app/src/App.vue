@@ -8,18 +8,43 @@ import SharedApp from "@cliproam/ui/app";
 import HistoryView from "@cliproam/ui/history";
 import { isNative, isQuickPaste } from "@cliproam/ui/platform";
 import UpdaterDialog from "./features/updater/UpdaterDialog.vue";
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke, addPluginListener } from "@tauri-apps/api/core";
 import { native, type DroppedFiles } from "@cliproam/ui/native";
 import { initializeBossKey } from "./features/settings/bossKey";
 import { initializeStickyDesktop } from "./features/sticky/stickyWindows";
-import { iosShortcutsAvailable, initializeIosShortcuts } from "./features/shortcuts/iosShortcuts";
+import { iosShortcutsAvailable, iosUsesShortcutAutomations, initializeIosShortcuts } from "./features/shortcuts/iosShortcuts";
 import { initializeIosWidget } from "./features/sticky/iosWidget";
 import { initializeAndroidWidget } from "./features/sticky/androidWidget";
 import { initializeAndroidSms } from "./features/shortcuts/androidSms";
 
+const quickPasteTabs = [
+  { view: "history", label: "历史" },
+  { view: "favorites", label: "收藏" },
+  { view: "sticky", label: "便签" },
+] as const;
+const quickPasteView = ref<(typeof quickPasteTabs)[number]["view"]>("history");
+
+async function switchQuickPasteTab(event: KeyboardEvent, index: number): Promise<void> {
+  const count = quickPasteTabs.length;
+  let target: number;
+  switch (event.key) {
+    case "ArrowLeft": target = (index + count - 1) % count; break;
+    case "ArrowRight": target = (index + 1) % count; break;
+    case "Home": target = 0; break;
+    case "End": target = count - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  const tab = quickPasteTabs[target]!;
+  quickPasteView.value = tab.view;
+  await nextTick();
+  document.getElementById(`quick-paste-tab-${tab.view}`)?.focus();
+}
+
 const mobileSettingsSections = computed(() => iosShortcutsAvailable.value ? [
-  { id: "ios-shortcuts", title: "快捷指令", description: "短信自动同步、文本与文件上传" },
+  { id: "ios-shortcuts", title: "快捷指令", description: iosUsesShortcutAutomations.value
+    ? "短信与通知自动同步、文本与文件上传" : "短信自动同步、文本与文件上传" },
 ] : []);
 
 const sharedApp = ref<InstanceType<typeof SharedApp>>();
@@ -85,8 +110,22 @@ onMounted(async () => {
     <template #navigation-extra>
       <SButton v-if="isNative" @click="lanTransfer?.open()"><Radio :size="16" />局域网传输<LanUnreadBadge :count="lanUnread" /></SButton>
     </template>
-    <template #quick-paste="{ bindings, register }">
-      <HistoryView :ref="register" v-bind="bindings" quick-paste />
+    <template #quick-paste="{ bindings, register, fetchFavoritePage }">
+      <div class="quick-paste-workspace">
+        <div class="quick-paste-tabs" role="tablist" aria-label="快速粘贴内容" @mousedown.left.self="native.startWindowDrag()">
+          <button v-for="(tab, index) in quickPasteTabs" :id="`quick-paste-tab-${tab.view}`" :key="tab.view"
+            type="button" role="tab" aria-controls="quick-paste-panel" :aria-selected="quickPasteView === tab.view"
+            :tabindex="quickPasteView === tab.view ? 0 : -1"
+            @click="quickPasteView = tab.view" @keydown="switchQuickPasteTab($event, index)">
+            {{ tab.label }}
+          </button>
+        </div>
+        <div id="quick-paste-panel" class="quick-paste-panel" role="tabpanel" :aria-labelledby="`quick-paste-tab-${quickPasteView}`">
+          <HistoryView :key="quickPasteView" :ref="register" v-bind="bindings" quick-paste
+            :favorites="quickPasteView === 'favorites'" :sticky="quickPasteView === 'sticky'"
+            :fetch-history-page="quickPasteView === 'favorites' ? fetchFavoritePage : bindings.fetchHistoryPage" />
+        </div>
+      </div>
     </template>
     <template #settings="{ currentUsername }">
       <RustSettingsDialog :current-username="currentUsername" />

@@ -14,10 +14,46 @@ html.paste-window-root .app-shell { overflow: clip; }
 .app-shell.paste-app:not(.mobile-app) .history-list .history-item .kind-icon > svg { width: 18px; height: 18px; }
 .app-shell.paste-app:not(.mobile-app) .history-list .entry-body { gap: 3px; }
 .paste-app { display: block; }
+.quick-paste-workspace {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+}
+.quick-paste-panel { min-width: 0; min-height: 0; }
+.quick-paste-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px 12px 0;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-background);
+  cursor: grab;
+  user-select: none;
+}
+.quick-paste-tabs:active { cursor: grabbing; }
+.quick-paste-tabs button {
+  min-width: 64px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--color-secondary-text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.quick-paste-tabs button:hover { background: var(--sui-bg-hover); }
+.quick-paste-tabs button[aria-selected="true"] {
+  border-bottom-color: currentColor;
+  background: var(--sui-bg-active);
+  color: var(--sui-primary);
+}
+.quick-paste-tabs button:focus-visible { outline: 2px solid var(--sui-primary); outline-offset: -3px; }
 .paste-app .toolbar { cursor: grab; user-select: none; }
 .paste-app .toolbar:active { cursor: grabbing; }
 .paste-app .footer-hint { gap: 8px; }
-.paste-app .history-content { grid-template-rows: 6px auto minmax(0, 1fr) 36px; }
+.paste-app .quick-paste-panel .history-content { grid-template-rows: auto minmax(0, 1fr) 36px; }
 .paste-app .app-content {
   height: 100%;
   border: 0;

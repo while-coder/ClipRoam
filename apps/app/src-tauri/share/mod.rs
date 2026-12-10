@@ -146,18 +146,21 @@ pub(crate) async fn native_configure_ios_shortcuts(
 }
 
 #[tauri::command]
-pub(crate) async fn native_add_ios_sms_shortcut(app: AppHandle, url: String) -> Result<(), String> {
+pub(crate) async fn native_open_ios_shortcuts(
+    app: AppHandle,
+    url: Option<String>,
+) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
         app.share_receiver()
-            .add_sms_shortcut(&url)
+            .open_shortcuts(url.as_deref())
             .await
             .map_err(|e| e.to_string())
     }
     #[cfg(not(target_os = "ios"))]
     {
         let _ = (app, url);
-        Err("快速添加短信自动同步需要 iOS 27 或更新版本".to_string())
+        Err("当前平台不支持 iOS 快捷指令".to_string())
     }
 }
 

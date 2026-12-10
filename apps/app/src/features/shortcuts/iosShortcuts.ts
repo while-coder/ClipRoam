@@ -1,4 +1,4 @@
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { activeAccountSession } from "@cliproam/ui/account-session";
 import { errorMessage } from "@cliproam/ui/errors";
@@ -6,33 +6,36 @@ import { errorMessage } from "@cliproam/ui/errors";
 export const iosShortcutsAvailable = ref(false);
 export const iosShortcutsReady = ref(false);
 export const iosShortcutsError = ref("");
-export const iosQuickAddSupported = ref(false);
-export const iosQuickAdding = ref(false);
-export const iosQuickAddError = ref("");
+export const iosUsesShortcutAutomations = ref(false);
+export const iosShortcutsOpening = ref<"app" | "template" | null>(null);
+export const iosShortcutsOpenError = ref("");
 
 // Public template only: account credentials remain in Keychain, never in this URL.
 const smsShortcutUrl = import.meta.env.VITE_IOS_SMS_SHORTCUT_URL?.trim() ?? "";
-export const iosQuickAddConfigured = isShortcutShareUrl(smsShortcutUrl);
+export const iosSmsTemplateAvailable = computed(() => iosUsesShortcutAutomations.value
+  && /^https:\/\/www\.icloud\.com\/shortcuts\/[a-fA-F0-9]{32}\/?$/.test(smsShortcutUrl));
 
-function isShortcutShareUrl(value: string): boolean {
-  return /^https:\/\/www\.icloud\.com\/shortcuts\/[a-fA-F0-9]{32}\/?$/.test(value);
+export async function openIosShortcuts(target: "app" | "template"): Promise<void> {
+  if (!iosShortcutsAvailable.value || iosShortcutsOpening.value) return;
+  if (target === "template" && !iosSmsTemplateAvailable.value) return;
+  iosShortcutsOpenError.value = "";
+  iosShortcutsOpening.value = target;
+  try {
+    await invoke("native_open_ios_shortcuts", { url: target === "template" ? smsShortcutUrl : null });
+  } catch (error) {
+    const destination = target === "template" ? "快捷指令模板" : "系统快捷指令";
+    iosShortcutsOpenError.value = `无法打开${destination}：${errorMessage(error)}`;
+  } finally {
+    iosShortcutsOpening.value = null;
+  }
 }
 
-export async function quickAddIosSmsShortcut(): Promise<void> {
-  if (iosQuickAdding.value) return;
-  iosQuickAddError.value = "";
-  if (!iosQuickAddSupported.value || !iosQuickAddConfigured || !iosShortcutsReady.value) return;
-  iosQuickAdding.value = true;
-  try { await invoke("native_add_ios_sms_shortcut", { url: smsShortcutUrl }); }
-  catch (error) { iosQuickAddError.value = `无法打开快捷指令添加页面：${errorMessage(error)}`; }
-  finally { iosQuickAdding.value = false; }
-}
 const reconfiguration = ref(0);
 export function reconfigureIosShortcuts(): void { reconfiguration.value++; }
 
 export function initializeIosShortcuts(osVersion: string): () => void {
   iosShortcutsAvailable.value = true;
-  iosQuickAddSupported.value = Number.parseInt(osVersion, 10) >= 27;
+  iosUsesShortcutAutomations.value = Number.parseInt(osVersion, 10) >= 27;
   let disposed = false;
   let queue = Promise.resolve();
   const stop = watch([activeAccountSession, reconfiguration], ([owner, revision], [previous, previousRevision]) => {

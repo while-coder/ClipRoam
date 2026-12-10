@@ -78,6 +78,7 @@ const { isMobile } = usePlatform();
 const mobileLayout = useMobileLayout();
 const folderPanelWidth = ref(190);
 const isQuickPaste = computed(() => props.quickPaste === true);
+const showFavoriteFolders = computed(() => props.favorites && !isQuickPaste.value);
 const collectionName = computed(() => props.sticky ? "便签" : props.favorites ? "收藏夹" : "剪贴板历史");
 const pageTitle = computed(() => props.sticky ? "便签" : props.favorites ? favoriteFolderId.value ? folderTitle.value : "收藏夹" : "剪贴板历史");
 const pageActive = useHistoryEvents(refreshVisiblePage, () => props.active !== false);
@@ -112,8 +113,8 @@ async function loadFolders(): Promise<void> {
     if (token === folderLoadToken && !session.signal.aborted) foldersError.value = errorMessage(error);
   } finally { if (token === folderLoadToken) foldersLoading.value = false; }
 }
-watch([() => props.favorites, () => destinationIds.value.length > 0], () => {
-  if (props.favorites || destinationIds.value.length) void loadFolders();
+watch([showFavoriteFolders, () => destinationIds.value.length > 0], () => {
+  if (showFavoriteFolders.value || destinationIds.value.length) void loadFolders();
 });
 onBeforeUnmount(() => { folderLoadToken++; });
 function chooseDestination(ids: readonly string[], folderId: string | null = null): void {
@@ -252,7 +253,7 @@ const {
 
 function refreshVisiblePage(): void {
   if (!pageActive.value) return;
-  if (props.favorites || destinationIds.value.length) void loadFolders();
+  if (showFavoriteFolders.value || destinationIds.value.length) void loadFolders();
   void refreshPage();
 }
 watch(pageActive, (active) => {
@@ -268,7 +269,7 @@ async function refreshCurrentPage(): Promise<void> {
   refreshing.value = true;
   try {
     if (props.sticky) await getAccountSession()?.history.listSticky(true);
-    await Promise.all([fetchPage(currentPage.value), props.favorites ? loadFolders() : undefined]);
+    await Promise.all([fetchPage(currentPage.value), showFavoriteFolders.value ? loadFolders() : undefined]);
   } catch (error) {
     showNotification({ message: `读取${collectionName.value}失败：${errorMessage(error)}`, tone: "error" });
   } finally {
@@ -584,20 +585,17 @@ defineExpose({ focusSearch, focusSearchInput, currentPage, openEntryPreview });
 </script>
 
 <template>
-  <div class="history-workspace app-content" :class="{ 'with-favorite-folders': favorites && !mobileLayout }" :style="{ '--folder-panel-width': `${folderPanelWidth}px` }">
-  <FavoriteFoldersPanel v-if="favorites && !mobileLayout" v-model="favoriteFolderId" :folders="folders" :loading="foldersLoading" :error="foldersError" @refresh="loadFolders" />
-  <SidebarResizer v-if="favorites && !mobileLayout" storage-key="cliproam.folderPanelWidth" label="收藏目录宽度"
+  <div class="history-workspace app-content" :class="{ 'with-favorite-folders': showFavoriteFolders && !mobileLayout }" :style="{ '--folder-panel-width': `${folderPanelWidth}px` }">
+  <FavoriteFoldersPanel v-if="showFavoriteFolders && !mobileLayout" v-model="favoriteFolderId" :folders="folders" :loading="foldersLoading" :error="foldersError" @refresh="loadFolders" />
+  <SidebarResizer v-if="showFavoriteFolders && !mobileLayout" storage-key="cliproam.folderPanelWidth" label="收藏目录宽度"
     :default-width="190" :min-width="160" :max-width="400" :content-min-width="320" @resize="folderPanelWidth = $event" />
-  <WorkspacePage :title="pageTitle" layout="history" :data-history-selecting="selecting || undefined">
-    <template v-if="favorites && mobileLayout" #title>
+  <WorkspacePage :title="pageTitle" layout="history" :hide-header="isQuickPaste" :data-history-selecting="selecting || undefined">
+    <template v-if="showFavoriteFolders && mobileLayout" #title>
       <FavoriteFoldersPanel v-model="favoriteFolderId" :folders="folders" :loading="foldersLoading" :error="foldersError" @refresh="loadFolders" />
     </template>
     <template v-if="favorites" #status>收藏夹</template>
     <template v-else-if="sticky" #status>独立保存的便签 · 取消后同步关闭各设备窗口</template>
     <template #menu><WorkspaceMenu /></template>
-    <template v-if="isQuickPaste" #header>
-      <div class="paste-drag-strip" aria-hidden="true" @mousedown.left="startWindowDrag"></div>
-    </template>
     <template v-if="!isQuickPaste" #actions>
       <SButton :disabled="deleting || (!selecting && !pageEntries.length)" @click="selecting ? clearSelection() : beginSelection()">
         <ListChecks :size="15" aria-hidden="true" />
@@ -669,7 +667,7 @@ defineExpose({ focusSearch, focusSearchInput, currentPage, openEntryPreview });
         </div>
       </div>
       <SButton v-if="favorites && favoriteFolderId && committedQuery" size="small" @click="favoriteFolderId = ''">搜索全部收藏</SButton>
-      <p v-if="mobileLayout" class="mobile-history-hint">{{ selecting ? "点击条目勾选，仅选择当前页；返回可退出选择" : "单击条目预览，长按打开菜单" }}</p>
+      <p v-if="mobileLayout" class="mobile-history-hint">{{ isQuickPaste ? "单击条目粘贴，单击图片或文件图标预览" : selecting ? "点击条目勾选，仅选择当前页；返回可退出选择" : "单击条目预览，长按打开菜单" }}</p>
     </section>
     </template>
 
@@ -911,6 +909,7 @@ defineExpose({ focusSearch, focusSearchInput, currentPage, openEntryPreview });
 <style scoped>
 .history-workspace { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; min-width: 0; }
 .history-workspace.with-favorite-folders { grid-template-columns: var(--folder-panel-width, 190px) minmax(0, 1fr); }
+.history-item :deep(.entry-content) { display: block; white-space: nowrap; text-overflow: ellipsis; }
 .entry-folder-path { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toolbar { container: history-toolbar / inline-size; }
 .history-refresh.s-button { flex: none; width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 5px; }

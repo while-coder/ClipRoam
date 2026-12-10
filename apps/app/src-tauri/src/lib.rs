@@ -108,7 +108,7 @@ pub fn run() {
             share::native_configure_ios_widget,
             share::native_configure_android_widget,
             share::native_configure_android_sms,
-            share::native_add_ios_sms_shortcut,
+            share::native_open_ios_shortcuts,
             updater::native_update_permission_status,
             updater::native_update_request_permission,
             updater::native_update_check,

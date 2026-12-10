@@ -67,7 +67,7 @@ struct ShortcutConfiguration<'a> {
 #[cfg(target_os = "ios")]
 #[derive(Serialize)]
 struct ShortcutLink<'a> {
-    url: &'a str,
+    url: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -175,9 +175,9 @@ impl<R: Runtime> ShareReceiver<R> {
     }
 
     #[cfg(target_os = "ios")]
-    pub async fn add_sms_shortcut(&self, url: &str) -> Result<()> {
+    pub async fn open_shortcuts(&self, url: Option<&str>) -> Result<()> {
         self.0
-            .run_mobile_plugin_async::<serde_json::Value>("addSmsShortcut", ShortcutLink { url })
+            .run_mobile_plugin_async::<serde_json::Value>("openShortcuts", ShortcutLink { url })
             .await
             .map(|_| ())
             .map_err(Into::into)
