@@ -2,10 +2,10 @@
 import { appName } from "./branding";
 
 import { errorMessage } from "./utils";
-import { clientSessionManager, archiveKeyFor } from "./features/sync/clientSessionManager";
+import { clientSessionManager } from "./features/sync/clientSessionManager";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { native, type DroppedFiles, type Unlisten } from "./platform/native";
-import { DEFAULT_AUTO_RECEIVE_CLIPBOARD, DEFAULT_AUTO_UPLOAD_LIMIT_MB, DEFAULT_EXCLUDE_PATTERNS, DEFAULT_WATCH_CLIPBOARD } from "./config";
+import { DEFAULT_AUTO_UPLOAD_LIMIT_MB } from "./config";
 import { LoaderCircle } from "lucide-vue-next";
 import WorkspaceLayout from "./components/WorkspaceLayout.vue";
 import { openModalCount } from "@qingfeng346/ui-kit/components/SModal.vue";
@@ -271,24 +271,15 @@ async function connectAndSave(draft: SetupDraft): Promise<void> {
       username: session.user.username,
       sessionToken: session.sessionToken,
     };
-    // 重登同一账号档案保留它的偏好；换账号从默认开始，避免跨账号污染。
-    const sameArchive = archiveKeyFor(getActiveConfig()) === archiveKeyFor(config);
     await persistSyncConfig(config);
     setActiveConfig(config);
     currentUsername.value = config.username;
+    // 从登录账号自己的档案读取偏好，首次登录时由存储层提供默认值。
     const accountPreferences = await loadAccountPreferences();
     const preferences: AccountPreferences = applyServerSettings({
       ...accountPreferences,
       // 自动上传档位不能超过服务器单文件上限：登录响应带回，随偏好持久化。
       autoUploadLimitMb: DEFAULT_AUTO_UPLOAD_LIMIT_MB,
-      autoReceiveClipboardText: sameArchive ? accountPreferences.autoReceiveClipboardText : DEFAULT_AUTO_RECEIVE_CLIPBOARD,
-      autoReceiveClipboardImage: sameArchive ? accountPreferences.autoReceiveClipboardImage : DEFAULT_AUTO_RECEIVE_CLIPBOARD,
-      watchClipboardText: sameArchive ? accountPreferences.watchClipboardText : DEFAULT_WATCH_CLIPBOARD,
-      watchClipboardImage: sameArchive ? accountPreferences.watchClipboardImage : DEFAULT_WATCH_CLIPBOARD,
-      watchClipboardFiles: sameArchive ? accountPreferences.watchClipboardFiles : DEFAULT_WATCH_CLIPBOARD,
-      excludePatterns: sameArchive
-        ? accountPreferences.excludePatterns
-        : [...DEFAULT_EXCLUDE_PATTERNS],
     }, session.settings);
     await persistAccountPreferences(preferences);
     refreshPending();

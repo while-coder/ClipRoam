@@ -132,6 +132,10 @@ export const AuthCredentialsSchema = z.object({
   device: DeviceSchema.extend({ id: DeviceIdSchema }),
 });
 
+export const AuthRegisterCredentialsSchema = AuthCredentialsSchema.extend({
+  username: AuthCredentialsSchema.shape.username.min(6),
+});
+
 export const AuthVerifyCredentialsSchema = AuthCredentialsSchema.omit({ password: true }).extend({
   sessionToken: z.string().min(1).max(256),
 });

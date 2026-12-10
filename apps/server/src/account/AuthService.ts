@@ -1,4 +1,4 @@
-import { AuthCredentialsSchema, AuthVerifyCredentialsSchema, ChangePasswordSchema } from "@cliproam/protocol";
+import { AuthCredentialsSchema, AuthRegisterCredentialsSchema, AuthVerifyCredentialsSchema, ChangePasswordSchema } from "@cliproam/protocol";
 import { ClipRoamStore, InvalidCredentialsError, UsernameTakenError } from "./ClipRoamStore.js";
 import type { AuthenticatedUser } from "./AccountStore.js";
 
@@ -8,11 +8,11 @@ export class AuthService {
   constructor(private readonly store: ClipRoamStore) {}
 
   async register(body: unknown): Promise<HttpResult> {
-    const parsed = AuthCredentialsSchema.safeParse(body);
+    const parsed = AuthRegisterCredentialsSchema.safeParse(body);
     if (!parsed.success) {
       return {
         statusCode: 400,
-        payload: { code: "INVALID_CREDENTIALS", message: "账号需为 3-32 位字母、数字或 _.-，密码至少 6 位" },
+        payload: { code: "INVALID_CREDENTIALS", message: "账号需为 6-32 位字母、数字或 _.-，密码长度需为 6-128 位" },
       };
     }
     try {

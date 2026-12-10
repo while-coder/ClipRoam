@@ -15,6 +15,7 @@ import { appName } from "../../branding";
 import { errorMessage } from "../../utils";
 import { computed, ref } from "vue";
 import { ArrowLeft, Server, ShieldCheck, Trash2 } from "lucide-vue-next";
+import { AuthCredentialsSchema, AuthRegisterCredentialsSchema } from "@cliproam/protocol";
 import { normalizeServerAddress } from "./authApi";
 import { DEFAULT_SERVER_ADDRESS } from "../../config";
 import type { SyncConfig } from "../../types";
@@ -42,10 +43,12 @@ const emit = defineEmits<{
 const setupServerAddress = ref(DEFAULT_SERVER_ADDRESS);
 const setupUsername = ref("");
 const setupPassword = ref("");
+const confirmPassword = ref("");
 const authMode = ref<AuthMode>("login");
 const serverFieldError = ref("");
 const usernameFieldError = ref("");
 const passwordFieldError = ref("");
+const confirmPasswordFieldError = ref("");
 const presetServerAddresses = [
   "https://nas2.while.net.cn:16443/cliproam",
   "https://nas.while.net.cn:18443/cliproam",
@@ -88,16 +91,16 @@ function setFields(config?: SyncConfig): void {
   setupServerAddress.value = config?.serverAddress || DEFAULT_SERVER_ADDRESS;
   setupUsername.value = config?.username || "";
   setupPassword.value = "";
-  authMode.value = "login";
+  setAuthMode("login");
   serverFieldError.value = "";
-  usernameFieldError.value = "";
-  passwordFieldError.value = "";
 }
 
 function resetCredentials(): void {
   setupPassword.value = "";
+  confirmPassword.value = "";
   usernameFieldError.value = "";
   passwordFieldError.value = "";
+  confirmPasswordFieldError.value = "";
   emit("reset-error");
 }
 
@@ -136,9 +139,11 @@ function validateServerField(): string | undefined {
 }
 
 function validateUsernameField(): boolean {
-  usernameFieldError.value = /^[a-zA-Z0-9_.-]{3,32}$/.test(setupUsername.value.trim())
+  const registering = authMode.value === "register";
+  const schema = registering ? AuthRegisterCredentialsSchema : AuthCredentialsSchema;
+  usernameFieldError.value = schema.shape.username.safeParse(setupUsername.value).success
     ? ""
-    : "账号需为 3-32 位字母、数字或 _.-";
+    : `账号需为 ${registering ? 6 : 3}-32 位字母、数字或 _.-`;
   return !usernameFieldError.value;
 }
 
@@ -149,14 +154,22 @@ function validatePasswordField(): boolean {
   }
   const length = setupPassword.value.length;
   passwordFieldError.value = length >= 6 && length <= 128 ? "" : "密码长度需为 6-128 位";
+  if (confirmPassword.value) validateConfirmPasswordField();
   return !passwordFieldError.value;
 }
 
+function validateConfirmPasswordField(): boolean {
+  if (!confirmPassword.value) {
+    confirmPasswordFieldError.value = "请再次输入密码";
+  } else {
+    confirmPasswordFieldError.value = confirmPassword.value === setupPassword.value ? "" : "两次输入的密码不一致";
+  }
+  return !confirmPasswordFieldError.value;
+}
+
 function switchAuthMode(mode: AuthMode): void {
-  authMode.value = mode;
+  setAuthMode(mode);
   emit("reset-error");
-  usernameFieldError.value = "";
-  passwordFieldError.value = "";
 }
 
 function submit(): void {
@@ -165,7 +178,8 @@ function submit(): void {
   const serverAddress = validateServerField();
   const usernameValid = validateUsernameField();
   const passwordValid = validatePasswordField();
-  if (!serverAddress || !usernameValid || !passwordValid) return;
+  const confirmationValid = authMode.value === "login" || validateConfirmPasswordField();
+  if (!serverAddress || !usernameValid || !passwordValid || !confirmationValid) return;
   if (canUseSavedSession.value && matchingSavedSession.value) {
     emit("retry-session", matchingSavedSession.value);
     return;
@@ -180,6 +194,10 @@ function submit(): void {
 
 function setAuthMode(mode: AuthMode): void {
   authMode.value = mode;
+  confirmPassword.value = "";
+  usernameFieldError.value = "";
+  passwordFieldError.value = "";
+  confirmPasswordFieldError.value = "";
 }
 
 function focusServerInput(): void {
@@ -259,7 +277,7 @@ defineExpose({ setFields, setAuthMode, focusServerInput, focusPasswordInput });
               type="text"
               autocomplete="username"
               spellcheck="false"
-              placeholder="选择或输入账号"
+              :placeholder="authMode === 'register' ? '输入 6-32 位账号' : '选择或输入账号'"
               :disabled="busy"
               :invalid="Boolean(usernameFieldError)"
               @update:value="selectAccount"
@@ -284,6 +302,19 @@ defineExpose({ setFields, setAuthMode, focusServerInput, focusPasswordInput });
           :disabled="busy"
           :invalid="Boolean(passwordFieldError)"
           @blur="validatePasswordField"
+        />
+      </SFormItem>
+
+      <SFormItem v-if="authMode === 'register'" label="确认密码" :error="confirmPasswordFieldError">
+        <SInput
+          id="account-confirm-password"
+          v-model:value="confirmPassword"
+          type="password"
+          autocomplete="new-password"
+          placeholder="请再次输入密码"
+          :disabled="busy"
+          :invalid="Boolean(confirmPasswordFieldError)"
+          @blur="validateConfirmPasswordField"
         />
       </SFormItem>
 
